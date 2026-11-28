@@ -57,6 +57,7 @@ The digitizer includes optional Gemini-backed AI assistance. All AI features deg
 | Variable                           | Purpose                                                                             | Required |
 | ---------------------------------- | ----------------------------------------------------------------------------------- | -------- |
 | `VITE_GEMINI_API_KEY`              | Enables Gemini classification, OCR legend extraction, and georeference suggestions  | No       |
+| `VITE_GEMINI_MODEL`                | Gemini model for AI features; defaults to `gemini-4-neon`                           | No       |
 | `VITE_GEOREF_SUGGESTION_PROXY_URL` | Proxy endpoint for georeference suggestions (takes priority over direct Gemini key) | No       |
 
 ### Feature behaviour and fallback order
