@@ -5,6 +5,10 @@ import {
   type RgbColor
 } from 'app/lib/color_calibration';
 import type { LegendItem } from 'app/lib/ocr_adapter';
+import {
+  clipMultiPolygonAgainstPdfRects,
+  type PdfRect
+} from 'app/lib/pdf_exclusion';
 
 type Pair = [number, number];
 type Ring = Pair[];
@@ -40,6 +44,8 @@ export interface VectorExtractionOptions {
   minAreaM2?: number;
   /** Maximum CIEDE2000 color distance to match a legend fill swatch (default 21). */
   maxDeltaE?: number;
+  /** Rectangular regions in unscaled PDF viewport coordinates excluded from vector extraction. */
+  excludedRegions?: ReadonlyArray<PdfRect>;
 }
 
 /** Single vector zoning polygon extracted in unscaled PDF viewport coordinates. */
@@ -243,15 +249,50 @@ export function extractVectorZoningFromOperatorList(
     if (transformedRings.length === 0) return;
 
     const grouped = groupCompoundPathRings(transformedRings);
+    const excludedRegions = options.excludedRegions ?? [];
     for (const poly of grouped) {
-      rawPolygons.push({
-        zoneIndex: colorMatch.zoneIndex,
-        legendItem: legend[colorMatch.zoneIndex],
-        confidence: colorMatch.confidence,
-        coords: poly.coords,
-        bbox: poly.bbox,
-        area: poly.area
-      });
+      if (excludedRegions.length === 0) {
+        rawPolygons.push({
+          zoneIndex: colorMatch.zoneIndex,
+          legendItem: legend[colorMatch.zoneIndex],
+          confidence: colorMatch.confidence,
+          coords: poly.coords,
+          bbox: poly.bbox,
+          area: poly.area
+        });
+        continue;
+      }
+
+      const clippedParts = clipMultiPolygonAgainstPdfRects(
+        [poly.coords],
+        excludedRegions
+      );
+      for (const clippedCoords of clippedParts) {
+        if (clippedCoords.length === 0) continue;
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const [x, y] of clippedCoords[0]) {
+          if (x < minX) minX = x;
+          if (y < minY) minY = y;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
+        }
+        let netArea = Math.abs(signedRingArea(clippedCoords[0]));
+        for (let h = 1; h < clippedCoords.length; h++) {
+          netArea -= Math.abs(signedRingArea(clippedCoords[h]));
+        }
+        if (netArea < minPdfArea) continue;
+        rawPolygons.push({
+          zoneIndex: colorMatch.zoneIndex,
+          legendItem: legend[colorMatch.zoneIndex],
+          confidence: colorMatch.confidence,
+          coords: clippedCoords,
+          bbox: [minX, minY, maxX, maxY],
+          area: netArea
+        });
+      }
     }
   };
 

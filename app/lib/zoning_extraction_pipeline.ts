@@ -7,6 +7,14 @@ import {
   type OcrAdapter
 } from 'app/lib/ocr_adapter';
 import {
+  isPointInAnyPdfRect,
+  isRectFullyExcluded,
+  maskExcludedRectsOnCanvas,
+  maskExcludedRectsOnRgbaBuffer,
+  scalePdfRects,
+  type PdfRect
+} from 'app/lib/pdf_exclusion';
+import {
   createLocalParcelBoundaryIndex,
   snapPolygonToParcelBoundaries
 } from 'app/lib/parcel_snapping';
@@ -65,6 +73,7 @@ export interface CalibratedLegendCropParams {
   displayCanvas: HTMLCanvasElement;
   cropBoxPx: { x: number; y: number; width: number; height: number };
   displayScale: number;
+  excludedRegions?: ReadonlyArray<PdfRect>;
   adapter?: OcrAdapter;
 }
 
@@ -76,6 +85,7 @@ export interface ZoningExtractionPipelineParams {
   legend: LegendResult;
   confirmedControlPoints: TransformControlPoint[];
   sourceName: string;
+  excludedRegions?: ReadonlyArray<PdfRect>;
   parcelFile?: Blob | null;
   parcelMode?: ParcelExtractionMode;
   snapToleranceMeters?: number;
@@ -103,22 +113,36 @@ export async function extractCalibratedLegendFromCrop(
     displayCanvas,
     cropBoxPx,
     displayScale,
+    excludedRegions = [],
     adapter = ocrAdapter
   } = params;
 
   const safeDisplayScale =
     Number.isFinite(displayScale) && displayScale > 0 ? displayScale : 1;
 
+  const pdfX = cropBoxPx.x / safeDisplayScale;
+  const pdfY = cropBoxPx.y / safeDisplayScale;
+  const pdfW = Math.max(1, cropBoxPx.width / safeDisplayScale);
+  const pdfH = Math.max(1, cropBoxPx.height / safeDisplayScale);
+  const cropPdfRect: PdfRect = {
+    x: pdfX,
+    y: pdfY,
+    width: pdfW,
+    height: pdfH
+  };
+
+  if (
+    excludedRegions.length > 0 &&
+    isRectFullyExcluded(cropPdfRect, excludedRegions)
+  ) {
+    return null;
+  }
+
   const tempCanvas = document.createElement('canvas');
   let renderedViaPdfPage = false;
 
   if (pdfPage) {
     try {
-      const pdfX = cropBoxPx.x / safeDisplayScale;
-      const pdfY = cropBoxPx.y / safeDisplayScale;
-      const pdfW = Math.max(1, cropBoxPx.width / safeDisplayScale);
-      const pdfH = Math.max(1, cropBoxPx.height / safeDisplayScale);
-
       const maxScaleForSide = MAX_LEGEND_CROP_SIDE_PX / Math.max(pdfW, pdfH, 1);
       const renderScale = Math.max(
         1.5,
@@ -169,6 +193,32 @@ export async function extractCalibratedLegendFromCrop(
     }
   }
 
+  const localExcludedRects: PdfRect[] =
+    excludedRegions.length > 0
+      ? excludedRegions
+          .map((region) => {
+            const scaleX = tempCanvas.width / pdfW;
+            const scaleY = tempCanvas.height / pdfH;
+            return {
+              x: (region.x - pdfX) * scaleX,
+              y: (region.y - pdfY) * scaleY,
+              width: region.width * scaleX,
+              height: region.height * scaleY
+            };
+          })
+          .filter(
+            (r) =>
+              r.x + r.width > 0 &&
+              r.y + r.height > 0 &&
+              r.x < tempCanvas.width &&
+              r.y < tempCanvas.height
+          )
+      : [];
+
+  if (localExcludedRects.length > 0) {
+    maskExcludedRectsOnCanvas(tempCanvas, localExcludedRects, 'white');
+  }
+
   const pngDataUrl = tempCanvas.toDataURL('image/png');
   const rawLegend = await adapter.extractLegend(pngDataUrl);
   if (!rawLegend) return null;
@@ -187,6 +237,21 @@ export async function extractCalibratedLegendFromCrop(
         tempCanvas.width,
         tempCanvas.height
       );
+      if (localExcludedRects.length > 0) {
+        const clonedData = new Uint8ClampedArray(imageData.data);
+        const maskedImage = {
+          width: imageData.width,
+          height: imageData.height,
+          data: clonedData
+        };
+        maskExcludedRectsOnRgbaBuffer(maskedImage, localExcludedRects, {
+          r: 255,
+          g: 255,
+          b: 255,
+          a: 255
+        });
+        return calibrateLegendSwatches(maskedImage, rawLegend);
+      }
       return calibrateLegendSwatches(imageData, rawLegend);
     } catch {
       return rawLegend;
@@ -213,6 +278,7 @@ export async function runZoningExtractionPipeline(
     legend,
     confirmedControlPoints,
     sourceName,
+    excludedRegions = [],
     parcelFile = null,
     parcelMode = 'classify_parcels',
     snapToleranceMeters = 5,
@@ -249,7 +315,8 @@ export async function runZoningExtractionPipeline(
         {
           boundaryLineColor: legend.boundary_line,
           metersPerPdfUnit,
-          minAreaM2: 8
+          minAreaM2: 8,
+          excludedRegions
         }
       );
     } catch {
@@ -263,7 +330,8 @@ export async function runZoningExtractionPipeline(
     pdfPage,
     displayCanvas,
     safeDisplayScale,
-    unscaledDims
+    unscaledDims,
+    excludedRegions
   );
 
   // Stage 3A: Parcel-driven zonal classification (default when Parcel GeoJSON is loaded)
@@ -278,6 +346,7 @@ export async function runZoningExtractionPipeline(
       vectorPolygons,
       rasterImage: highRes.imageData,
       rasterScale: highRes.scale,
+      excludedRegions,
       mode: parcelMode,
       marginMeters: Math.max(snapToleranceMeters, 25),
       onStatus
@@ -304,10 +373,21 @@ export async function runZoningExtractionPipeline(
 
   // Stage 3B: PDF-only extraction (or legacy outline-snapping mode)
   onStatus?.('Extracting zoning polygons at full resolution...');
-  const textMaskBoxes = await extractCanvasTextMaskBoxes(
+  const scaledExcludedBoxes = scalePdfRects(excludedRegions, highRes.scale);
+  const rawTextMaskBoxes = await extractCanvasTextMaskBoxes(
     pdfPage,
     highRes.scale
   );
+  const textMaskBoxes =
+    scaledExcludedBoxes.length > 0
+      ? rawTextMaskBoxes.filter(
+          (box) =>
+            !isPointInAnyPdfRect(
+              { x: box.x + box.width / 2, y: box.y + box.height / 2 },
+              scaledExcludedBoxes
+            )
+        )
+      : rawTextMaskBoxes;
 
   const rasterPolygons = await extractionEngine.extractShapes(
     highRes.canvas,
@@ -316,7 +396,8 @@ export async function runZoningExtractionPipeline(
       boundaryLineColor: legend.boundary_line,
       metersPerPixel: metersPerPdfUnit / highRes.scale,
       minAreaM2: 10,
-      textMaskBoxes
+      textMaskBoxes,
+      excludedBoxes: scaledExcludedBoxes
     }
   );
 
@@ -487,11 +568,12 @@ async function renderHighResolutionPage(
   pdfPage: PipelinePdfPageLike | null,
   displayCanvas: HTMLCanvasElement,
   displayScale: number,
-  unscaledDims: { width: number; height: number }
+  unscaledDims: { width: number; height: number },
+  excludedRegions: ReadonlyArray<PdfRect> = []
 ): Promise<{
   canvas: HTMLCanvasElement;
   scale: number;
-  imageData: ImageData | null;
+  imageData: { width: number; height: number; data: Uint8ClampedArray } | null;
 }> {
   if (pdfPage && typeof pdfPage.render === 'function') {
     const longEdge = Math.max(unscaledDims.width, unscaledDims.height, 1);
@@ -509,7 +591,12 @@ async function renderHighResolutionPage(
     const viewport = pdfPage.getViewport({ scale: targetScale });
     offscreen.width = Math.max(1, Math.ceil(viewport.width));
     offscreen.height = Math.max(1, Math.ceil(viewport.height));
-    const ctx = offscreen.getContext('2d');
+    let ctx: CanvasRenderingContext2D | null = null;
+    try {
+      ctx = offscreen.getContext('2d');
+    } catch {
+      ctx = null;
+    }
 
     if (ctx && typeof pdfPage.render === 'function') {
       try {
@@ -518,15 +605,34 @@ async function renderHighResolutionPage(
           canvasContext: ctx,
           viewport
         }).promise;
-        let imageData: ImageData | null = null;
+        const scaledExcluded = scalePdfRects(excludedRegions, targetScale);
+        if (scaledExcluded.length > 0) {
+          maskExcludedRectsOnCanvas(offscreen, scaledExcluded, 'transparent');
+        }
+        let imageData: {
+          width: number;
+          height: number;
+          data: Uint8ClampedArray;
+        } | null = null;
         if (typeof ctx.getImageData === 'function') {
           try {
-            imageData = ctx.getImageData(
+            const rawImg = ctx.getImageData(
               0,
               0,
               offscreen.width,
               offscreen.height
             );
+            if (scaledExcluded.length > 0) {
+              const cloned = new Uint8ClampedArray(rawImg.data);
+              imageData = {
+                width: rawImg.width,
+                height: rawImg.height,
+                data: cloned
+              };
+              maskExcludedRectsOnRgbaBuffer(imageData, scaledExcluded);
+            } else {
+              imageData = rawImg;
+            }
           } catch {
             imageData = null;
           }
@@ -538,28 +644,71 @@ async function renderHighResolutionPage(
     }
   }
 
-  let fallbackImageData: ImageData | null = null;
-  const displayCtx = displayCanvas.getContext('2d');
+  const scaledExcluded = scalePdfRects(excludedRegions, displayScale);
+  let targetCanvas = displayCanvas;
   if (
-    displayCtx &&
-    typeof displayCtx.getImageData === 'function' &&
+    scaledExcluded.length > 0 &&
     displayCanvas.width > 0 &&
     displayCanvas.height > 0
   ) {
+    const clonedCanvas = document.createElement('canvas');
+    clonedCanvas.width = displayCanvas.width;
+    clonedCanvas.height = displayCanvas.height;
+    let cloneCtx: CanvasRenderingContext2D | null = null;
     try {
-      fallbackImageData = displayCtx.getImageData(
+      cloneCtx = clonedCanvas.getContext('2d');
+    } catch {
+      cloneCtx = null;
+    }
+    if (cloneCtx && typeof cloneCtx.drawImage === 'function') {
+      cloneCtx.drawImage(displayCanvas, 0, 0);
+      maskExcludedRectsOnCanvas(clonedCanvas, scaledExcluded, 'transparent');
+      targetCanvas = clonedCanvas;
+    }
+  }
+
+  let fallbackImageData: {
+    width: number;
+    height: number;
+    data: Uint8ClampedArray;
+  } | null = null;
+  let displayCtx: CanvasRenderingContext2D | null = null;
+  try {
+    displayCtx = targetCanvas.getContext('2d');
+  } catch {
+    displayCtx = null;
+  }
+  if (
+    displayCtx &&
+    typeof displayCtx.getImageData === 'function' &&
+    targetCanvas.width > 0 &&
+    targetCanvas.height > 0
+  ) {
+    try {
+      const rawFallback = displayCtx.getImageData(
         0,
         0,
-        displayCanvas.width,
-        displayCanvas.height
+        targetCanvas.width,
+        targetCanvas.height
       );
+      if (scaledExcluded.length > 0) {
+        const cloned = new Uint8ClampedArray(rawFallback.data);
+        fallbackImageData = {
+          width: rawFallback.width,
+          height: rawFallback.height,
+          data: cloned
+        };
+        maskExcludedRectsOnRgbaBuffer(fallbackImageData, scaledExcluded);
+      } else {
+        fallbackImageData = rawFallback;
+      }
     } catch {
       fallbackImageData = null;
     }
   }
 
   return {
-    canvas: displayCanvas,
+    canvas: targetCanvas,
     scale: displayScale,
     imageData: fallbackImageData
   };

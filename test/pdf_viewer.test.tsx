@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 
 import { PdfViewer } from 'app/components/pdf_viewer/PdfViewer';
+import { createStore, Provider } from 'jotai';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
+import { pdfExcludedRegionsAtom } from 'state/digitizer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -196,6 +198,113 @@ describe('PdfViewer workspace control', () => {
       'dissolve_parcels',
       'snap_outlines'
     ]);
+
+    act(() => root.unmount());
+    context.mockRestore();
+  });
+
+  it('allows drawing, viewing, and removing excluded PDF sections inside Legend & shape extraction', async () => {
+    const store = createStore();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const file = new File(['pdf'], 'zoning_with_tables.pdf', {
+      type: 'application/pdf'
+    });
+    Object.defineProperty(file, 'arrayBuffer', {
+      value: () => Promise.resolve(new ArrayBuffer(0))
+    });
+    const context = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue({} as CanvasRenderingContext2D);
+
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <PdfViewer file={file} />
+        </Provider>
+      );
+      await Promise.resolve();
+    });
+
+    const workflow = Array.from(container.querySelectorAll('button')).find(
+      (item) => item.textContent?.includes('Legend & shape extraction')
+    );
+    act(() => workflow?.click());
+
+    expect(container.textContent).toContain(
+      'Exclude PDF sections from analysis'
+    );
+
+    const excludeBtn = Array.from(container.querySelectorAll('button')).find(
+      (item) => item.textContent?.trim() === 'Exclude area'
+    );
+    expect(excludeBtn).toBeDefined();
+
+    act(() => excludeBtn?.click());
+    expect(container.textContent).toContain('Exclusion box active');
+
+    const pdfCanvas = container.querySelector<HTMLCanvasElement>('canvas');
+    expect(pdfCanvas).not.toBeNull();
+
+    // Drag a box from (20, 220) to (140, 340) on the rendered PDF canvas
+    act(() => {
+      pdfCanvas?.dispatchEvent(
+        new MouseEvent('mousedown', {
+          bubbles: true,
+          clientX: 20,
+          clientY: 220
+        })
+      );
+    });
+    act(() => {
+      pdfCanvas?.dispatchEvent(
+        new MouseEvent('mousemove', {
+          bubbles: true,
+          clientX: 140,
+          clientY: 340
+        })
+      );
+    });
+    await act(async () => {
+      pdfCanvas?.dispatchEvent(
+        new MouseEvent('mouseup', {
+          bubbles: true,
+          clientX: 140,
+          clientY: 340
+        })
+      );
+      await Promise.resolve();
+    });
+
+    const storedExclusions = store.get(pdfExcludedRegionsAtom);
+    expect(storedExclusions).toHaveLength(1);
+    expect(storedExclusions[0]).toMatchObject({
+      page: 1,
+      x: 20,
+      y: 220,
+      width: 120,
+      height: 120
+    });
+
+    // Visual overlay box and summary badge are rendered on the PDF viewer
+    expect(
+      container.querySelector('[data-testid="pdf-excluded-region-1"]')
+    ).not.toBeNull();
+    expect(container.textContent).toContain('1 excluded');
+    expect(container.textContent).toContain('Excluded 1');
+
+    // Removing the excluded area clears both Jotai state and the PDF overlay
+    const removeBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Remove Excluded 1 on page 1"]'
+    );
+    expect(removeBtn).not.toBeNull();
+    act(() => removeBtn?.click());
+
+    expect(store.get(pdfExcludedRegionsAtom)).toHaveLength(0);
+    expect(
+      container.querySelector('[data-testid="pdf-excluded-region-1"]')
+    ).toBeNull();
 
     act(() => root.unmount());
     context.mockRestore();

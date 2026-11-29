@@ -153,4 +153,95 @@ describe('zoning_extraction_pipeline', () => {
     expect(result.summaryMessage).toContain('30 zoning shapes');
     expect(result.summaryMessage).toContain('vector PDF paths');
   });
+
+  it('excludes vector and raster shapes inside excludedRegions and blocks legend crops inside excluded areas', async () => {
+    const displayCanvas = document.createElement('canvas');
+    displayCanvas.width = 612;
+    displayCanvas.height = 792;
+
+    const mockAdapter = {
+      extractLegend: vi.fn()
+    };
+
+    // Legend crop completely inside excluded region -> returns null without calling OCR
+    const skippedLegend = await extractCalibratedLegendFromCrop({
+      displayCanvas,
+      cropBoxPx: { x: 20, y: 620, width: 120, height: 100 },
+      displayScale: 1,
+      excludedRegions: [{ x: 0, y: 600, width: 250, height: 192 }],
+      adapter: mockAdapter
+    });
+    expect(skippedLegend).toBeNull();
+    expect(mockAdapter.extractLegend).not.toHaveBeenCalled();
+
+    // Two vector rectangles in PDF coords (remember Y flip: PDF y -> 792 - y):
+    // 1. Valid map zone at PDF [100..200, 500..600] -> viewport [100..200, 192..292]
+    // 2. Excluded legend/table swatch at PDF [40..120, 40..120] -> viewport [40..120, 672..752]
+    const makeBuf = (x: number, y: number, w: number, h: number) =>
+      new Float32Array([
+        PDF_DRAW_OPS.moveTo,
+        x,
+        y,
+        PDF_DRAW_OPS.lineTo,
+        x + w,
+        y,
+        PDF_DRAW_OPS.lineTo,
+        x + w,
+        y + h,
+        PDF_DRAW_OPS.lineTo,
+        x,
+        y + h,
+        PDF_DRAW_OPS.closePath
+      ]);
+
+    const fnArray = [
+      PDF_OPS.setFillRGBColor,
+      PDF_OPS.constructPath,
+      PDF_OPS.constructPath
+    ];
+    const argsArray: unknown[][] = [
+      ['#f7eeb5'],
+      [PDF_OPS.fill, [makeBuf(100, 500, 100, 100)], [100, 500, 200, 600]],
+      [PDF_OPS.fill, [makeBuf(40, 40, 80, 80)], [40, 40, 120, 120]]
+    ];
+
+    const mockPage: PipelinePdfPageLike = {
+      getViewport: ({ scale }) => ({
+        width: 612 * scale,
+        height: 792 * scale,
+        transform: [scale, 0, 0, -scale, 0, 792 * scale]
+      }),
+      render: () => ({ promise: Promise.resolve() }),
+      getOperatorList: () => Promise.resolve({ fnArray, argsArray })
+    };
+
+    const mockRasterEngine = {
+      extractShapes: vi.fn().mockResolvedValue([])
+    };
+
+    const result = await runZoningExtractionPipeline({
+      pdfPage: mockPage,
+      displayCanvas,
+      displayScale: 1,
+      legend: {
+        boundary_line: '#000000',
+        zones: [{ code: 'R-1', description: 'Residential', color: '#f7eeb5' }]
+      },
+      confirmedControlPoints: gcps,
+      sourceName: 'zoning_map.pdf',
+      excludedRegions: [{ x: 0, y: 650, width: 200, height: 142 }],
+      extractionEngine: mockRasterEngine
+    });
+
+    expect(result.features).toHaveLength(1);
+    expect(mockRasterEngine.extractShapes).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({
+        excludedBoxes: expect.arrayContaining([
+          expect.objectContaining({ x: 0 })
+        ])
+      })
+    );
+  });
 });

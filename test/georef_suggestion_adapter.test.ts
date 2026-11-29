@@ -730,7 +730,7 @@ describe('georef_suggestion_adapter', () => {
     const p4 = { x: 800, y: 800 };
 
     // Model mistakenly outputs [x, y] instead of [y, x]
-    generateContentMock.mockResolvedValueOnce({
+    generateContentMock.mockResolvedValue({
       response: {
         text: () =>
           JSON.stringify({
@@ -828,6 +828,22 @@ describe('georef_suggestion_adapter', () => {
     const nw = suggestions.find((s) => s.pdf.x === 150 && s.pdf.y === 200);
     expect(nw).toBeDefined();
     expect(nw!.map.lon).toBeCloseTo(transformPoint(trueTransform, p1).lon, 6);
+
+    const filtered = await adapter.suggestPoints({
+      page: 1,
+      mapCenter: { lon: -74, lat: 40.7 },
+      mapBounds: { west: -74.1, south: 40.6, east: -73.9, north: 40.8 },
+      pdfPageWidth: 1000,
+      pdfPageHeight: 1000,
+      excludedRegions: [{ x: 140, y: 190, width: 20, height: 20 }]
+    });
+    expect(filtered).toHaveLength(3);
+    expect(filtered.every((s) => s.provenance === 'gemini_grounded')).toBe(
+      true
+    );
+    expect(filtered.some((s) => s.pdf.x === 150 && s.pdf.y === 200)).toBe(
+      false
+    );
   });
 
   it('attaches a sanitized diagnostic message when every Gemini model fails', async () => {
@@ -847,5 +863,21 @@ describe('georef_suggestion_adapter', () => {
     expect(suggestions).toHaveLength(4);
     expect(suggestions.every((s) => s.provenance === 'heuristic')).toBe(true);
     expect(suggestions[0].diagnosticMessage).toContain('API key');
+  });
+
+  it('filters out georeference suggestions falling inside excluded PDF regions', async () => {
+    const adapter = new HeuristicGeorefSuggestionAdapter();
+    // Default PDF dims 612x792 -> lower-left placeholder is near (134.64, 617.76)
+    const suggestions = await adapter.suggestPoints({
+      page: 1,
+      mapCenter: { lon: -83.04, lat: 39.98 },
+      mapBounds: { west: -83.08, south: 39.95, east: -83.0, north: 40.01 },
+      excludedRegions: [{ x: 0, y: 500, width: 250, height: 292 }]
+    });
+
+    expect(suggestions).toHaveLength(3);
+    expect(suggestions.every((s) => !(s.pdf.x <= 250 && s.pdf.y >= 500))).toBe(
+      true
+    );
   });
 });

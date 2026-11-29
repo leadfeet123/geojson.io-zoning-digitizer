@@ -16,7 +16,13 @@ import {
 import type { ChangeEvent, DragEvent, MouseEvent } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAtom } from 'jotai';
-import { extractedLegendAtom } from 'state/digitizer';
+import { nanoid } from 'nanoid';
+import { extractedLegendAtom, pdfExcludedRegionsAtom } from 'state/digitizer';
+import {
+  canvasCropToPdfRect,
+  getExcludedRegionsForPage,
+  isRectFullyExcluded
+} from 'app/lib/pdf_exclusion';
 import type { ParcelExtractionMode } from 'app/lib/parcel_zoning_classifier';
 import {
   extractCalibratedLegendFromCrop,
@@ -76,6 +82,7 @@ export function PdfViewer({
   const parcelFileInputRef = useRef<HTMLInputElement | null>(null);
   const onPageChangeRef = useRef(onPageChange);
   const onPageCountChangeRef = useRef(onPageCountChange);
+  const lastFileRef = useRef<File | null>(file);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -97,9 +104,8 @@ export function PdfViewer({
   const [renderedSize, setRenderedSize] = useState({ width: 0, height: 0 });
 
   const [extractedLegend, setExtractedLegend] = useAtom(extractedLegendAtom);
-  const [digitizerFeatures, setDigitizerFeatures] = useAtom(
-    digitizerFeaturesAtom
-  );
+  const [excludedRegions, setExcludedRegions] = useAtom(pdfExcludedRegionsAtom);
+  const [, setDigitizerFeatures] = useAtom(digitizerFeaturesAtom);
   const [parcelFile, setParcelFile] = useState<File | null>(null);
   const [parcelMode, setParcelMode] =
     useState<ParcelExtractionMode>('classify_parcels');
@@ -109,7 +115,7 @@ export function PdfViewer({
     string | null
   >(null);
   const [isExtractingShapes, setIsExtractingShapes] = useState(false);
-  const [isCroppingMode, setIsCroppingMode] = useState(false);
+  const [cropMode, setCropMode] = useState<'legend' | 'exclusion' | null>(null);
   const [isDrawingCrop, setIsDrawingCrop] = useState(false);
   const [cropStart, setCropStart] = useState<{ x: number; y: number } | null>(
     null
@@ -119,10 +125,20 @@ export function PdfViewer({
   const [legendCropMessage, setLegendCropMessage] = useState<string | null>(
     null
   );
+  const [exclusionMessage, setExclusionMessage] = useState<string | null>(null);
   const [isWorkflowOpen, setIsWorkflowOpen] = useState(false);
   const [pageInput, setPageInput] = useState('1');
 
+  const isCroppingMode = cropMode !== null;
+  const isLegendCropMode = cropMode === 'legend';
+  const isExclusionCropMode = cropMode === 'exclusion';
+
   const activePage = page ?? internalPage;
+  const excludedRegionsOnPage = useMemo(
+    () => getExcludedRegionsForPage(excludedRegions, activePage),
+    [excludedRegions, activePage]
+  );
+
   const extractionInputsRef = useRef({
     file,
     parcelFile,
@@ -131,6 +147,7 @@ export function PdfViewer({
     activePage,
     snapToleranceInput,
     extractedLegend,
+    excludedRegions,
     renderedScale
   });
   extractionInputsRef.current = {
@@ -141,8 +158,17 @@ export function PdfViewer({
     activePage,
     snapToleranceInput,
     extractedLegend,
+    excludedRegions,
     renderedScale
   };
+
+  useEffect(() => {
+    if (lastFileRef.current !== file) {
+      lastFileRef.current = file;
+      setExcludedRegions([]);
+      setExclusionMessage(null);
+    }
+  }, [file, setExcludedRegions]);
 
   const setPage = useCallback(
     (nextPage: number) => {
@@ -158,7 +184,6 @@ export function PdfViewer({
 
   const canGoPrev = activePage > 1;
   const canGoNext = activePage < pageCount;
-  const totalControlPointCount = controlPoints.length;
   const confirmedControlPointCount = useMemo(
     () =>
       controlPoints.filter(
@@ -429,17 +454,89 @@ export function PdfViewer({
       const canvas = canvasRef.current;
       if (!canvas) return;
 
+      const rect = canvas.getBoundingClientRect();
+      const effectiveEnd =
+        cropEnd.x === cropStart.x &&
+        cropEnd.y === cropStart.y &&
+        (event.clientX !== 0 || event.clientY !== 0)
+          ? { x: event.clientX - rect.left, y: event.clientY - rect.top }
+          : cropEnd;
+
       // Calculate crop dimensions
-      const x = Math.min(cropStart.x, cropEnd.x);
-      const y = Math.min(cropStart.y, cropEnd.y);
-      const width = Math.abs(cropEnd.x - cropStart.x);
-      const height = Math.abs(cropEnd.y - cropStart.y);
+      const x = Math.min(cropStart.x, effectiveEnd.x);
+      const y = Math.min(cropStart.y, effectiveEnd.y);
+      const width = Math.abs(effectiveEnd.x - cropStart.x);
+      const height = Math.abs(effectiveEnd.y - cropStart.y);
 
       if (width < 10 || height < 10) {
-        // Too small to be a real crop
-        setLegendCropMessage(
-          'Crop area was too small. Drag a larger box around the legend.'
+        if (isExclusionCropMode) {
+          setExclusionMessage(
+            'Excluded area was too small. Drag a larger box around the PDF section to ignore.'
+          );
+        } else {
+          setLegendCropMessage(
+            'Crop area was too small. Drag a larger box around the legend.'
+          );
+        }
+        setCropStart(null);
+        setCropEnd(null);
+        return;
+      }
+
+      const scale = Number(canvas.dataset.pdfScale ?? renderedScale) || 1;
+      const pdfPageWidth = Number(canvas.dataset.pdfPageWidth ?? '0');
+      const pdfPageHeight = Number(canvas.dataset.pdfPageHeight ?? '0');
+
+      if (isExclusionCropMode) {
+        const pdfRect = canvasCropToPdfRect({
+          cropBoxPx: { x, y, width, height },
+          canvasClientRect: { width: rect.width, height: rect.height },
+          pdfPageWidth,
+          pdfPageHeight,
+          displayScale: scale
+        });
+
+        setCropMode(null);
+        setCropStart(null);
+        setCropEnd(null);
+
+        if (!pdfRect || pdfRect.width < 2 || pdfRect.height < 2) {
+          setExclusionMessage(
+            'Excluded area was outside the PDF page bounds. Drag inside the page.'
+          );
+          return;
+        }
+
+        setExcludedRegions((prev) => [
+          ...prev,
+          {
+            id: nanoid(10),
+            page: activePage,
+            ...pdfRect
+          }
+        ]);
+        setExclusionMessage(
+          `Excluded area added on page ${activePage}. This section will be ignored during PDF analysis.`
         );
+        return;
+      }
+
+      const candidateLegendPdfRect = canvasCropToPdfRect({
+        cropBoxPx: { x, y, width, height },
+        canvasClientRect: { width: rect.width, height: rect.height },
+        pdfPageWidth,
+        pdfPageHeight,
+        displayScale: scale
+      });
+      if (
+        candidateLegendPdfRect &&
+        excludedRegionsOnPage.length > 0 &&
+        isRectFullyExcluded(candidateLegendPdfRect, excludedRegionsOnPage)
+      ) {
+        setLegendCropMessage(
+          'Selected area is inside an excluded PDF section. Remove the exclusion or crop outside it.'
+        );
+        setCropMode(null);
         setCropStart(null);
         setCropEnd(null);
         return;
@@ -448,12 +545,12 @@ export function PdfViewer({
       setIsExtracting(true);
       try {
         const pdfPage = docState ? await docState.getPage(activePage) : null;
-        const scale = Number(canvas.dataset.pdfScale ?? renderedScale) || 1;
         const legend = await extractCalibratedLegendFromCrop({
           pdfPage,
           displayCanvas: canvas,
           cropBoxPx: { x, y, width, height },
-          displayScale: scale
+          displayScale: scale,
+          excludedRegions: excludedRegionsOnPage
         });
 
         if (!legend) {
@@ -483,7 +580,7 @@ export function PdfViewer({
         );
       } finally {
         setIsExtracting(false);
-        setIsCroppingMode(false);
+        setCropMode(null);
         setCropStart(null);
         setCropEnd(null);
       }
@@ -493,8 +590,11 @@ export function PdfViewer({
       cropEnd,
       cropStart,
       docState,
+      excludedRegionsOnPage,
       isDrawingCrop,
+      isExclusionCropMode,
       renderedScale,
+      setExcludedRegions,
       setExtractedLegend
     ]
   );
@@ -551,6 +651,7 @@ export function PdfViewer({
         legend: extractedLegend,
         confirmedControlPoints: confirmedGCPs,
         sourceName: file ? file.name : 'extracted_shapes',
+        excludedRegions: excludedRegionsOnPage,
         parcelFile,
         parcelMode,
         snapToleranceMeters,
@@ -568,7 +669,8 @@ export function PdfViewer({
         currentInputs.controlPoints !== inputs.controlPoints ||
         currentInputs.activePage !== inputs.activePage ||
         currentInputs.snapToleranceInput !== inputs.snapToleranceInput ||
-        currentInputs.extractedLegend !== inputs.extractedLegend
+        currentInputs.extractedLegend !== inputs.extractedLegend ||
+        currentInputs.excludedRegions !== inputs.excludedRegions
       ) {
         throw new Error(
           'Extraction inputs changed. Please run extraction again.'
@@ -598,6 +700,7 @@ export function PdfViewer({
     activePage,
     controlPoints,
     docState,
+    excludedRegionsOnPage,
     extractedLegend,
     file,
     parcelFile,
@@ -631,6 +734,23 @@ export function PdfViewer({
     [extractedLegend, setExtractedLegend]
   );
 
+  const removeExcludedRegion = useCallback(
+    (idToRemove: string) => {
+      setExcludedRegions((prev) =>
+        prev.filter((region) => region.id !== idToRemove)
+      );
+      setExclusionMessage(null);
+    },
+    [setExcludedRegions]
+  );
+
+  const clearExcludedRegionsOnPage = useCallback(() => {
+    setExcludedRegions((prev) =>
+      prev.filter((region) => region.page !== activePage)
+    );
+    setExclusionMessage(`Cleared excluded areas on page ${activePage}.`);
+  }, [activePage, setExcludedRegions]);
+
   const handleUploadClick = useCallback(() => {
     fileInputRef.current?.click();
   }, []);
@@ -638,19 +758,31 @@ export function PdfViewer({
   const startLegendCrop = useCallback(() => {
     setIsWorkflowOpen(true);
     setLegendCropMessage(null);
-    setIsCroppingMode(true);
+    setCropStart(null);
+    setCropEnd(null);
+    setIsDrawingCrop(false);
+    setCropMode('legend');
   }, []);
 
-  const cancelLegendCrop = useCallback(() => {
-    setIsCroppingMode(false);
+  const startExclusionCrop = useCallback(() => {
+    setIsWorkflowOpen(true);
+    setExclusionMessage(null);
+    setCropStart(null);
+    setCropEnd(null);
+    setIsDrawingCrop(false);
+    setCropMode('exclusion');
+  }, []);
+
+  const cancelCropMode = useCallback(() => {
+    setCropMode(null);
     setIsDrawingCrop(false);
     setCropStart(null);
     setCropEnd(null);
   }, []);
 
   useEffect(() => {
-    if (isPickingPdfPoint) cancelLegendCrop();
-  }, [isPickingPdfPoint, cancelLegendCrop]);
+    if (isPickingPdfPoint) cancelCropMode();
+  }, [isPickingPdfPoint, cancelCropMode]);
 
   const commitPageInput = useCallback(() => {
     const requestedPage = Number.parseInt(pageInput, 10);
@@ -881,33 +1013,45 @@ export function PdfViewer({
 
       {(isCroppingMode || isPickingPdfPoint) && (
         <div
-          className="flex items-center justify-between gap-3 border-b border-amber-200 bg-amber-50 px-3 py-2 text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100"
+          className={
+            isExclusionCropMode
+              ? 'flex items-center justify-between gap-3 border-b border-red-200 bg-red-50 px-3 py-2 text-red-950 dark:border-red-800 dark:bg-red-950/40 dark:text-red-100'
+              : 'flex items-center justify-between gap-3 border-b border-amber-200 bg-amber-50 px-3 py-2 text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100'
+          }
           role="status"
           aria-live="polite"
         >
           <div>
             <p className="text-xs font-semibold">
-              {isCroppingMode
+              {isLegendCropMode
                 ? isExtracting
                   ? 'Extracting legend'
                   : 'Legend crop active'
-                : 'Control point placement active'}
+                : isExclusionCropMode
+                  ? 'Exclusion box active'
+                  : 'Control point placement active'}
             </p>
             <p className="text-xs">
-              {isCroppingMode
+              {isLegendCropMode
                 ? isExtracting
                   ? 'Reading the selected legend area.'
                   : 'Drag a box around the zoning legend on this page.'
-                : 'Click the matching location on this PDF page.'}
+                : isExclusionCropMode
+                  ? 'Drag a box around tables, statistics, or non-map sections on this PDF page to ignore them.'
+                  : 'Click the matching location on this PDF page.'}
             </p>
           </div>
           {isCroppingMode && !isExtracting && (
             <button
               type="button"
-              onClick={cancelLegendCrop}
-              className="shrink-0 px-2 py-1 text-xs font-medium border border-amber-400 rounded hover:bg-amber-100 dark:border-amber-700 dark:hover:bg-amber-900"
+              onClick={cancelCropMode}
+              className={
+                isExclusionCropMode
+                  ? 'shrink-0 px-2 py-1 text-xs font-medium border border-red-400 rounded hover:bg-red-100 dark:border-red-700 dark:hover:bg-red-900'
+                  : 'shrink-0 px-2 py-1 text-xs font-medium border border-amber-400 rounded hover:bg-amber-100 dark:border-amber-700 dark:hover:bg-amber-900'
+              }
             >
-              Cancel crop
+              {isExclusionCropMode ? 'Cancel exclusion' : 'Cancel crop'}
             </button>
           )}
         </div>
@@ -928,6 +1072,9 @@ export function PdfViewer({
             <span className="ml-auto text-xs tabular-nums text-gray-500 dark:text-gray-400">
               {confirmedControlPointCount}/3 GCPs ·{' '}
               {hasLegend ? (extractedLegend?.zones.length ?? 0) : 0} zones
+              {excludedRegionsOnPage.length > 0
+                ? ` · ${excludedRegionsOnPage.length} excluded`
+                : ''}
             </span>
             {isWorkflowOpen ? (
               <ChevronUpIcon aria-hidden="true" />
@@ -1000,6 +1147,96 @@ export function PdfViewer({
                   </ul>
                 </div>
               )}
+
+              <div className="space-y-2 border-t border-gray-200 pt-3 dark:border-gray-700">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p className="text-xs font-medium text-gray-800 dark:text-gray-100">
+                      Exclude PDF sections from analysis
+                    </p>
+                    <p className="text-xs text-gray-600 dark:text-gray-300">
+                      Mask out tables, statistics, title blocks, or the legend
+                      box (after capturing it) so they are ignored in all PDF
+                      analysis.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {excludedRegionsOnPage.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={clearExcludedRegionsOnPage}
+                        disabled={isExtracting || isExtractingShapes}
+                        className="px-2.5 py-1.5 text-xs font-medium text-red-700 border border-red-200 rounded hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-red-800 dark:text-red-300 dark:hover:bg-red-950/40"
+                      >
+                        Clear page
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={startExclusionCrop}
+                      disabled={
+                        isCroppingMode ||
+                        isExtracting ||
+                        isExtractingShapes ||
+                        isPickingPdfPoint
+                      }
+                      className="px-2.5 py-1.5 text-xs font-medium text-gray-800 border border-gray-300 rounded hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:text-gray-100 dark:hover:bg-gray-800"
+                    >
+                      Exclude area
+                    </button>
+                  </div>
+                </div>
+
+                {exclusionMessage && (
+                  <p
+                    className="text-xs text-gray-700 dark:text-gray-200"
+                    role="status"
+                    aria-live="polite"
+                  >
+                    {exclusionMessage}
+                  </p>
+                )}
+
+                {excludedRegionsOnPage.length > 0 && (
+                  <div>
+                    <p className="mb-1 text-xs font-medium text-gray-800 dark:text-gray-100">
+                      Excluded areas on page {activePage}
+                    </p>
+                    <ul className="flex flex-wrap gap-1.5">
+                      {excludedRegionsOnPage.map((region, index) => {
+                        const label = region.label || `Excluded ${index + 1}`;
+                        return (
+                          <li
+                            key={region.id}
+                            className="flex items-center gap-1.5 border border-red-300 bg-red-50/70 px-2 py-1 text-xs dark:border-red-800 dark:bg-red-950/30"
+                          >
+                            <span
+                              className="w-2.5 h-2.5 rounded-sm border border-red-500 bg-red-400/40"
+                              aria-hidden="true"
+                            />
+                            <span className="font-medium text-gray-700 dark:text-gray-200">
+                              {label}
+                            </span>
+                            <span className="text-[11px] tabular-nums text-gray-500 dark:text-gray-400">
+                              ({Math.round(region.width)}&times;
+                              {Math.round(region.height)} pt)
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => removeExcludedRegion(region.id)}
+                              className="grid w-4 h-4 place-items-center text-gray-500 hover:text-red-600"
+                              aria-label={`Remove ${label} on page ${activePage}`}
+                              title="Remove this excluded PDF area"
+                            >
+                              &times;
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                )}
+              </div>
 
               <div className="space-y-2 border-t border-gray-200 pt-3 dark:border-gray-700">
                 <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1172,19 +1409,69 @@ export function PdfViewer({
               onMouseUp={handleCanvasMouseUp}
               onMouseLeave={handleCanvasMouseUp}
               className={
-                isCroppingMode
-                  ? 'mx-auto bg-white shadow-sm cursor-crosshair ring-2 ring-amber-300'
-                  : isPickingPdfPoint
+                isExclusionCropMode
+                  ? 'mx-auto bg-white shadow-sm cursor-crosshair ring-2 ring-red-400'
+                  : isCroppingMode
                     ? 'mx-auto bg-white shadow-sm cursor-crosshair ring-2 ring-amber-300'
-                    : isDragging
-                      ? 'mx-auto bg-white shadow-sm cursor-grabbing select-none'
-                      : 'mx-auto bg-white shadow-sm cursor-grab'
+                    : isPickingPdfPoint
+                      ? 'mx-auto bg-white shadow-sm cursor-crosshair ring-2 ring-amber-300'
+                      : isDragging
+                        ? 'mx-auto bg-white shadow-sm cursor-grabbing select-none'
+                        : 'mx-auto bg-white shadow-sm cursor-grab'
               }
               aria-label="Rendered PDF page"
             />
+            {excludedRegionsOnPage.length > 0 && renderedSize.width > 0 && (
+              <div className="absolute inset-0 pointer-events-none">
+                {excludedRegionsOnPage.map((region, index) => {
+                  const label = region.label || `Excluded ${index + 1}`;
+                  return (
+                    <div
+                      key={region.id}
+                      data-testid={`pdf-excluded-region-${index + 1}`}
+                      className="absolute border-2 border-dashed border-red-600/80 bg-red-500/15"
+                      style={{
+                        left: region.x * renderedScale,
+                        top: region.y * renderedScale,
+                        width: region.width * renderedScale,
+                        height: region.height * renderedScale,
+                        backgroundImage:
+                          'repeating-linear-gradient(135deg, rgba(220, 38, 38, 0.14) 0px, rgba(220, 38, 38, 0.14) 6px, transparent 6px, transparent 12px)'
+                      }}
+                      aria-label={`${label} on page ${activePage}`}
+                    >
+                      <div className="inline-flex items-center gap-1 bg-red-700/90 px-1.5 py-0.5 text-[10px] font-semibold text-white shadow-sm">
+                        <span>{label}</span>
+                        <button
+                          type="button"
+                          disabled={isPickingPdfPoint || isCroppingMode}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            removeExcludedRegion(region.id);
+                          }}
+                          className={
+                            isPickingPdfPoint || isCroppingMode
+                              ? 'pointer-events-none leading-none opacity-60'
+                              : 'pointer-events-auto leading-none hover:text-red-200'
+                          }
+                          aria-label={`Delete ${label} from PDF overlay`}
+                          title={`Remove ${label}`}
+                        >
+                          &times;
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
             {isCroppingMode && cropStart && cropEnd && (
               <div
-                className="absolute border-2 border-amber-500 bg-amber-500/20 pointer-events-none"
+                className={
+                  isExclusionCropMode
+                    ? 'absolute border-2 border-dashed border-red-600 bg-red-500/20 pointer-events-none'
+                    : 'absolute border-2 border-amber-500 bg-amber-500/20 pointer-events-none'
+                }
                 style={{
                   left: Math.min(cropStart.x, cropEnd.x),
                   top: Math.min(cropStart.y, cropEnd.y),

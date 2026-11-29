@@ -1,5 +1,11 @@
 import { inflateSync, unzlibSync } from 'fflate';
 import {
+  isPointInAnyPdfRect,
+  maskExcludedRectsOnCanvas,
+  scalePdfRects,
+  type PdfRect
+} from 'app/lib/pdf_exclusion';
+import {
   selectConsistentControlPoints,
   type CandidateControlPointOption
 } from 'app/lib/transform_engine';
@@ -217,19 +223,29 @@ export function extractAndMergePdfTextItems(
 }
 
 /**
- * Splits merged PDF text items into jurisdiction/title candidates and street labels.
+ * Splits merged PDF text items into jurisdiction/title candidates and street labels,
+ * ignoring any text items inside excluded PDF regions.
  */
 export function classifyPdfTextItems(
-  items: ReadonlyArray<ExtractedPdfTextItem>
+  items: ReadonlyArray<ExtractedPdfTextItem>,
+  excludedRegions: ReadonlyArray<PdfRect> = []
 ): {
   titleTextCandidates: string[];
   streetTextItems: ExtractedPdfTextItem[];
 } {
-  if (items.length === 0) {
+  const activeItems =
+    excludedRegions.length > 0
+      ? items.filter(
+          (item) =>
+            !isPointInAnyPdfRect({ x: item.x, y: item.y }, excludedRegions)
+        )
+      : items;
+
+  if (activeItems.length === 0) {
     return { titleTextCandidates: [], streetTextItems: [] };
   }
 
-  const bySizeDesc = [...items].sort((a, b) => b.fontSize - a.fontSize);
+  const bySizeDesc = [...activeItems].sort((a, b) => b.fontSize - a.fontSize);
   const titleSet = new Set<string>();
 
   // Top largest-font strings almost always include Municipality / County / Title
@@ -249,7 +265,7 @@ export function classifyPdfTextItems(
     }
   }
 
-  const streetTextItems = items.filter((item) => {
+  const streetTextItems = activeItems.filter((item) => {
     if (item.text.length < 3 || item.text.length > 55) return false;
     // Exclude long sentences or pure legend descriptions
     if (
@@ -682,7 +698,8 @@ function wrapDegrees(angle: number): number {
  */
 export async function extractPdfPageGeorefData(
   file: File,
-  pageNumber: number
+  pageNumber: number,
+  excludedRegions: ReadonlyArray<PdfRect> = []
 ): Promise<ExtractedPdfPageContext | null> {
   try {
     const pdfjs = await import('pdfjs-dist');
@@ -703,10 +720,16 @@ export async function extractPdfPageGeorefData(
       const pdfPage = await doc.getPage(clampedPage);
       const unscaledViewport = pdfPage.getViewport({ scale: 1 });
 
-      const embeddedGeoPoints =
+      const rawEmbeddedGeoPoints =
         doc.numPages === 1 || clampedPage === 1
           ? parseEmbeddedGeoPdfControlPoints(pdfBytes, unscaledViewport)
           : [];
+      const embeddedGeoPoints =
+        excludedRegions.length > 0
+          ? rawEmbeddedGeoPoints.filter(
+              (pt) => !isPointInAnyPdfRect(pt.pdf, excludedRegions)
+            )
+          : rawEmbeddedGeoPoints;
 
       const textContent = await pdfPage.getTextContent();
       const rawFragments: RawPdfTextFragment[] = [];
@@ -721,12 +744,21 @@ export async function extractPdfPageGeorefData(
         }
       }
 
-      const allTextItems = extractAndMergePdfTextItems(
+      const mergedTextItems = extractAndMergePdfTextItems(
         rawFragments,
         unscaledViewport
       );
-      const { titleTextCandidates, streetTextItems } =
-        classifyPdfTextItems(allTextItems);
+      const allTextItems =
+        excludedRegions.length > 0
+          ? mergedTextItems.filter(
+              (item) =>
+                !isPointInAnyPdfRect({ x: item.x, y: item.y }, excludedRegions)
+            )
+          : mergedTextItems;
+      const { titleTextCandidates, streetTextItems } = classifyPdfTextItems(
+        allTextItems,
+        excludedRegions
+      );
 
       let highResBase64Image: string | undefined;
       let renderedWidth: number | undefined;
@@ -755,6 +787,13 @@ export async function extractPdfPageGeorefData(
             canvasContext: ctx,
             viewport: renderViewport
           }).promise;
+          if (excludedRegions.length > 0) {
+            maskExcludedRectsOnCanvas(
+              offscreen,
+              scalePdfRects(excludedRegions, renderScale),
+              'white'
+            );
+          }
           highResBase64Image = offscreen.toDataURL('image/jpeg', 0.88);
           renderedWidth = offscreen.width;
           renderedHeight = offscreen.height;
@@ -788,7 +827,8 @@ export async function extractPdfPageGeorefData(
 export async function renderPdfLandmarkCrops(
   file: File,
   pageNumber: number,
-  targets: ReadonlyArray<{ id: string; x: number; y: number }>
+  targets: ReadonlyArray<{ id: string; x: number; y: number }>,
+  excludedRegions: ReadonlyArray<PdfRect> = []
 ): Promise<PdfLandmarkCrop[]> {
   if (targets.length === 0 || typeof document === 'undefined') {
     return [];
@@ -842,6 +882,13 @@ export async function renderPdfLandmarkCrops(
         canvasContext: fullCtx,
         viewport: finalViewport
       }).promise;
+      if (excludedRegions.length > 0) {
+        maskExcludedRectsOnCanvas(
+          fullCanvas,
+          scalePdfRects(excludedRegions, safeScale),
+          'white'
+        );
+      }
 
       const crops: PdfLandmarkCrop[] = [];
       for (const target of targets) {
