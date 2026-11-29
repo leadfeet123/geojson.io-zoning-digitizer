@@ -10,16 +10,73 @@ import {
   type CandidateControlPointOption
 } from 'app/lib/transform_engine';
 
-const TARGET_HIGH_RES_LONG_EDGE_PX = 2200;
+const TARGET_HIGH_RES_LONG_EDGE_PX = 1600;
 const CROP_OUTPUT_SIZE_PX = 448;
 const CROP_SPAN_FRACTION = 0.14;
 const MAX_OBJSTM_BYTES = 2 * 1024 * 1024;
 
 const STREET_KEYWORD_REGEX =
-  /\b(st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|ct|court|pl|place|cir|circle|pkwy|parkway|hwy|highway|way|ter|terrace|trl|trail|pike|turnpike|tpke|expy|expressway|fwy|freeway|route|rte|interstate|us[\s-]?\d+|i[\s-]?\d+|sr[\s-]?\d+|cr[\s-]?\d+|co\.?\s*rd)\b/i;
+  /\b(st|str|street|av|ave|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|ct|court|pl|place|cir|circle|pkwy|parkway|hwy|highway|way|ter|terrace|trl|trail|pike|turnpike|tpke|expy|expressway|fwy|freeway|aly|alley|loop|plz|plaza|sq|square|route|rte|interstate|us[\s-]?\d+|i[\s-]?\d+|sr[\s-]?\d+|cr[\s-]?\d+|sh[\s-]?\d+|co\.?\s*rd)\b/i;
 
 const TITLE_KEYWORD_REGEX =
   /\b(city|village|town|township|borough|county|parish|municipality|state|zoning|district|official|illinois|wisconsin|michigan|indiana|ohio|minnesota|iowa|missouri|california|texas|new\s+york|pennsylvania|florida|washington|oregon|colorado|massachusetts|virginia|north\s+carolina|georgia|new\s+jersey|maryland)\b/i;
+
+const US_STATE_ABBR_SET = new Set([
+  'AL',
+  'AK',
+  'AZ',
+  'AR',
+  'CA',
+  'CO',
+  'CT',
+  'DE',
+  'DC',
+  'FL',
+  'GA',
+  'HI',
+  'ID',
+  'IL',
+  'IN',
+  'IA',
+  'KS',
+  'KY',
+  'LA',
+  'ME',
+  'MD',
+  'MA',
+  'MI',
+  'MN',
+  'MS',
+  'MO',
+  'MT',
+  'NE',
+  'NV',
+  'NH',
+  'NJ',
+  'NM',
+  'NY',
+  'NC',
+  'ND',
+  'OH',
+  'OK',
+  'OR',
+  'PA',
+  'RI',
+  'SC',
+  'SD',
+  'TN',
+  'TX',
+  'UT',
+  'VT',
+  'VA',
+  'WA',
+  'WV',
+  'WI',
+  'WY'
+]);
+
+const US_STATE_NAMES_REGEX =
+  /\b(alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|district\s+of\s+columbia|florida|georgia|hawaii|idaho|illinois|indiana|iowa|kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|mississippi|missouri|montana|nebraska|nevada|new\s+hampshire|new\s+jersey|new\s+mexico|new\s+york|north\s+carolina|north\s+dakota|ohio|oklahoma|oregon|pennsylvania|rhode\s+island|south\s+carolina|south\s+dakota|tennessee|texas|utah|vermont|virginia|washington|west\s+virginia|wisconsin|wyoming)\b/i;
 
 /** Minimal viewport projection interface compatible with PDF.js PageViewport. */
 export interface PdfViewportLike {
@@ -84,6 +141,14 @@ export interface PdfLandmarkCrop {
   cropWidth: number;
   cropHeight: number;
   base64Image: string;
+}
+
+/** Structured jurisdiction hints parsed from PDF header/title text strings. */
+export interface ExtractedPdfJurisdictionHint {
+  municipality?: string;
+  county?: string;
+  state?: string;
+  rawRegionText?: string;
 }
 
 /**
@@ -254,22 +319,29 @@ export function classifyPdfTextItems(
       titleSet.add(item.text);
     }
   }
-  for (const item of bySizeDesc) {
+  const allFontsSorted = activeItems
+    .map((item) => item.fontSize)
+    .sort((a, b) => a - b);
+  const medianAllFont = allFontsSorted[Math.floor(allFontsSorted.length / 2)];
+
+  for (const item of bySizeDesc.slice(0, 40)) {
     if (titleSet.size >= 28) break;
+    if (item.fontSize < medianAllFont * 1.25) break;
     if (
       item.text.length >= 4 &&
       item.text.length <= 120 &&
-      TITLE_KEYWORD_REGEX.test(item.text)
+      TITLE_KEYWORD_REGEX.test(item.text) &&
+      !STREET_KEYWORD_REGEX.test(item.text)
     ) {
       titleSet.add(item.text);
     }
   }
 
-  const streetTextItems = activeItems.filter((item) => {
+  const preliminaryStreets = activeItems.filter((item) => {
     if (item.text.length < 3 || item.text.length > 55) return false;
-    // Exclude long sentences or pure legend descriptions
+    // Exclude non-street callouts, legend entries, and parcel/condo table headers
     if (
-      /\b(district|residential|commercial|industrial|agricultural|single\s+family|multi\s+family|legend|scale|feet|miles|copyright|prepared\s+by|ordinance)\b/i.test(
+      /\b(district|districts|overlay|residential|commercial|industrial|agricultural|single\s+family|multi\s+family|legend|scale|feet|miles|copyright|prepared\s+by|ordinance|condominium|condo|numbers|units?|parcels?|table|auditor|source|classification|zoning)\b/i.test(
         item.text
       )
     ) {
@@ -278,6 +350,18 @@ export function classifyPdfTextItems(
     return STREET_KEYWORD_REGEX.test(item.text);
   });
 
+  let streetTextItems = preliminaryStreets;
+  if (preliminaryStreets.length >= 8) {
+    const sortedFonts = preliminaryStreets
+      .map((item) => item.fontSize)
+      .sort((a, b) => a - b);
+    const medianFont = sortedFonts[Math.floor(sortedFonts.length / 2)];
+    // Reject oversized floating title/callout text that happened to contain a road suffix
+    streetTextItems = preliminaryStreets.filter(
+      (item) => item.fontSize <= medianFont * 2.0
+    );
+  }
+
   return {
     titleTextCandidates: Array.from(titleSet),
     streetTextItems
@@ -285,8 +369,116 @@ export function classifyPdfTextItems(
 }
 
 /**
+ * Parses clean municipality, county, and state hints from PDF title/header text items
+ * without concatenating unrelated metadata lines into a single unsearchable string.
+ */
+export function extractJurisdictionHintFromTitleItems(
+  titleItems: ReadonlyArray<string>
+): ExtractedPdfJurisdictionHint {
+  let municipality: string | undefined;
+  let county: string | undefined;
+  let state: string | undefined;
+
+  for (const raw of titleItems) {
+    const cleanedLead = raw
+      .replace(
+        /^(?:source|data\s+source|prepared\s+by|created\s+by|courtesy\s+of)\s*[:\-–—]\s*/i,
+        ''
+      )
+      .trim();
+
+    if (!state) {
+      const commaState = cleanedLead.match(/,\s*([A-Za-z]{2})\b/);
+      if (commaState && US_STATE_ABBR_SET.has(commaState[1].toUpperCase())) {
+        state = commaState[1].toUpperCase();
+      } else if (!STREET_KEYWORD_REGEX.test(cleanedLead)) {
+        const fullState = cleanedLead.match(US_STATE_NAMES_REGEX);
+        if (fullState) {
+          const remainder = cleanedLead
+            .replace(fullState[0], '')
+            .replace(/[^A-Za-z]/g, '')
+            .trim();
+          // Reject bare standalone words like "VIRGINIA" or "WASHINGTON" from split street labels
+          if (remainder.length >= 3) {
+            state = fullState[1];
+          }
+        }
+      }
+    }
+
+    if (!county) {
+      const countyMatch = cleanedLead.match(
+        /\b([A-Za-z][A-Za-z.'\s-]{1,28}?)\s+County\b/i
+      );
+      if (countyMatch) {
+        const candidateCounty = countyMatch[1]
+          .replace(/\b(?:the|of|in|by|for|from|source|map)\b/gi, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (candidateCounty.length >= 3) {
+          county = `${candidateCounty} County`;
+        }
+      }
+    }
+
+    if (!municipality) {
+      const explicitMuni = cleanedLead.match(
+        /\b((?:City|Village|Town|Borough|Municipality|Charter\s+Township|Township)\s+of\s+[A-Za-z][A-Za-z.'\s-]{1,35}?)(?=\s*(?:,|\b(?:zoning|official|comprehensive|land\s+use|district|map|ordinance|county)\b|$))/i
+      );
+      if (explicitMuni) {
+        municipality = explicitMuni[1].replace(/\s+/g, ' ').trim();
+      }
+    }
+  }
+
+  if (!municipality) {
+    for (const raw of titleItems.slice(0, 10)) {
+      const trimmed = raw.trim();
+      if (trimmed.length < 3 || trimmed.length > 50) continue;
+      if (!/[A-Za-z]{3,}/.test(trimmed)) continue;
+      // Skip pure dates, boilerplate headers, table labels, scale labels, and street names
+      if (
+        /^(?:official\s+)?(?:zoning|land\s+use|comprehensive|general|future)?\s*(?:map|districts?|classifications?|legend|scale|feet|miles|north)$/i.test(
+          trimmed
+        ) ||
+        /\b(?:source|auditor|prepared|ordinance|ord\.|overlay|condominium|condo|parcels?|numbers?|units?|table|classification|legend|feet|miles|city\s+hall|january|february|march|april|may|june|july|august|september|october|november|december)\b/i.test(
+          trimmed
+        ) ||
+        /^\d/.test(trimmed) ||
+        /\b(?:st|street|av|ave|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|ct|court|pl|place|pkwy|parkway|hwy|highway)\.?$/i.test(
+          trimmed
+        )
+      ) {
+        continue;
+      }
+
+      const stripped = trimmed
+        .replace(/,\s*[A-Za-z]{2}\b.*$/, '')
+        .replace(/\b(?:official|zoning|district|districts|map|plan)\b/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (stripped.length >= 3 && !/\bcounty\b/i.test(stripped)) {
+        municipality = stripped;
+        break;
+      }
+    }
+  }
+
+  const rawRegionText =
+    [municipality, county, state].filter(Boolean).join(', ') || undefined;
+
+  return {
+    municipality,
+    county,
+    state,
+    rawRegionText
+  };
+}
+
+/**
  * Infers candidate street intersection positions on a vector PDF by intersecting
- * the projection axes of angled/perpendicular street name labels.
+ * the projection axes of angled/perpendicular street name labels and selecting a
+ * spatially well-distributed set across the page.
  */
 export function inferVectorStreetCrossings(
   streetItems: ReadonlyArray<ExtractedPdfTextItem>,
@@ -296,12 +488,12 @@ export function inferVectorStreetCrossings(
 ): VectorStreetCrossingCandidate[] {
   if (streetItems.length < 2) return [];
 
-  // Deduplicate repeated labels along the same road axis, keeping representative labels
   const candidates: Array<VectorStreetCrossingCandidate & { score: number }> =
     [];
   const marginX = pdfPageWidth * 0.03;
   const marginY = pdfPageHeight * 0.03;
   const pageDiag = Math.hypot(pdfPageWidth, pdfPageHeight);
+  const maxSingleRayDist = pageDiag * 0.45;
 
   for (let i = 0; i < streetItems.length; i++) {
     const a = streetItems[i];
@@ -337,10 +529,14 @@ export function inferVectorStreetCrossings(
         continue;
       }
 
-      const distFromLabels =
-        Math.hypot(ix - a.x, iy - a.y) + Math.hypot(ix - b.x, iy - b.y);
-      // Prefer crossings where both street labels are reasonably close to the crossing
-      if (distFromLabels > pageDiag * 1.1) continue;
+      const distA = Math.hypot(ix - a.x, iy - a.y);
+      const distB = Math.hypot(ix - b.x, iy - b.y);
+      if (distA > maxSingleRayDist || distB > maxSingleRayDist) {
+        continue;
+      }
+
+      const distFromLabels = distA + distB;
+      if (distFromLabels > pageDiag * 0.75) continue;
 
       const score = sinAngle * 2 - distFromLabels / pageDiag;
       candidates.push({
@@ -354,7 +550,7 @@ export function inferVectorStreetCrossings(
 
   candidates.sort((a, b) => b.score - a.score);
 
-  const unique: VectorStreetCrossingCandidate[] = [];
+  const deduped: Array<VectorStreetCrossingCandidate & { score: number }> = [];
   const seenPairs = new Set<string>();
   for (const cand of candidates) {
     const pairKey = [cand.street1.toLowerCase(), cand.street2.toLowerCase()]
@@ -362,15 +558,65 @@ export function inferVectorStreetCrossings(
       .join('||');
     if (seenPairs.has(pairKey)) continue;
     seenPairs.add(pairKey);
-    unique.push({
-      street1: cand.street1,
-      street2: cand.street2,
-      pdf: cand.pdf
-    });
-    if (unique.length >= maxCandidates) break;
+    deduped.push(cand);
+    if (deduped.length >= Math.max(maxCandidates * 4, 48)) break;
   }
 
-  return unique;
+  if (deduped.length <= maxCandidates) {
+    return deduped.map(({ street1, street2, pdf }) => ({
+      street1,
+      street2,
+      pdf
+    }));
+  }
+
+  // Greedily pick high-scoring crossings that spread across all quadrants of the PDF
+  const chosen: Array<VectorStreetCrossingCandidate & { score: number }> = [
+    deduped[0]
+  ];
+  const remaining = deduped.slice(1);
+
+  while (chosen.length < maxCandidates && remaining.length > 0) {
+    let bestIdx = 0;
+    let bestCombined = -Infinity;
+
+    for (let i = 0; i < remaining.length; i++) {
+      const cand = remaining[i];
+      let minDist = Infinity;
+      let streetReuseCount = 0;
+      const s1Lower = cand.street1.toLowerCase();
+      const s2Lower = cand.street2.toLowerCase();
+
+      for (const prev of chosen) {
+        const d = Math.hypot(cand.pdf.x - prev.pdf.x, cand.pdf.y - prev.pdf.y);
+        if (d < minDist) minDist = d;
+        if (
+          prev.street1.toLowerCase() === s1Lower ||
+          prev.street2.toLowerCase() === s1Lower ||
+          prev.street1.toLowerCase() === s2Lower ||
+          prev.street2.toLowerCase() === s2Lower
+        ) {
+          streetReuseCount++;
+        }
+      }
+
+      const spreadBonus = Math.min(0.45, minDist / pageDiag) * 2.2;
+      const reusePenalty = streetReuseCount * 0.22;
+      const combined = cand.score + spreadBonus - reusePenalty;
+      if (combined > bestCombined) {
+        bestCombined = combined;
+        bestIdx = i;
+      }
+    }
+
+    chosen.push(remaining.splice(bestIdx, 1)[0]);
+  }
+
+  return chosen.map(({ street1, street2, pdf }) => ({
+    street1,
+    street2,
+    pdf
+  }));
 }
 
 /**

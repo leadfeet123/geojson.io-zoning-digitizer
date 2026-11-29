@@ -8,6 +8,7 @@ import { aiEnv } from 'app/lib/env_ai';
 import {
   defaultGeorefGeocoder,
   sanitizeRegionValue,
+  type GeoBoundingBox,
   type GeorefGeocoder,
   type GroundedIntersectionCandidate,
   type ResolvedJurisdiction
@@ -15,6 +16,7 @@ import {
 import { isPointInAnyPdfRect, type PdfRect } from 'app/lib/pdf_exclusion';
 import {
   classifyPdfTextItems,
+  extractJurisdictionHintFromTitleItems,
   extractPdfPageGeorefData,
   inferVectorStreetCrossings,
   renderPdfLandmarkCrops,
@@ -29,8 +31,8 @@ import {
 } from 'app/lib/transform_engine';
 import { nanoid } from 'nanoid';
 
-const GEMINI_TIMEOUT_MS = 45_000;
-const CROP_REFINE_TIMEOUT_MS = 25_000;
+const GEMINI_TIMEOUT_MS = 30_000;
+const CROP_REFINE_TIMEOUT_MS = 12_000;
 const FALLBACK_GEMINI_MODELS = [
   'gemini-4-hydrogen',
   'gemini-3.8-flash',
@@ -105,6 +107,14 @@ export interface GeorefSuggestionRequest {
   extractedContext?: ExtractedPdfPageContext | null;
   /** Optional PDF rectangular regions in unscaled page points to exclude from analysis. */
   excludedRegions?: ReadonlyArray<PdfRect>;
+  /**
+   * Optional hook invoked as soon as the target municipality/quadrant bounding box is
+   * resolved so the map can zoom to the target area before markers are placed.
+   */
+  onTargetRegionResolved?: (region: {
+    displayName: string;
+    bounds: GeoBoundingBox;
+  }) => Promise<void> | void;
 }
 
 /** Adapter contract for suggesting georeference control point pairs. */
@@ -254,12 +264,22 @@ export function parseGeorefSuggestionResponse(
   }
 }
 
+/** Optional image/page dimension context used to normalize pixel-space model coordinates. */
+export interface LandmarkCoordinateScaleHint {
+  imageWidth?: number;
+  imageHeight?: number;
+  pdfWidth?: number;
+  pdfHeight?: number;
+}
+
 /**
- * Parses Gemini's structured geographic context and [y, x] 0..1000 landmark output.
+ * Parses Gemini's structured geographic context and [y, x] 0..1000 landmark output,
+ * automatically normalizing pixel-space coordinates if a model emits image/PDF pixels.
  */
 export function parseStructuredGeminiLandmarks(
   jsonStr: string,
-  fallbackPage: number
+  fallbackPage: number,
+  scaleHint?: LandmarkCoordinateScaleHint
 ): {
   context: NonNullable<GeminiStructuredGeorefPayload['geographic_context']>;
   landmarks: ParsedModelLandmark[];
@@ -285,6 +305,47 @@ export function parseStructuredGeminiLandmarks(
         ? parsed.suggestions
         : [];
 
+    // Detect if the model returned image/PDF pixel coordinates (>1005) across the batch
+    let maxFirst = 0;
+    let maxSecond = 0;
+    for (const item of rawItems) {
+      if (Array.isArray(item.point_2d) && item.point_2d.length >= 2) {
+        const v0 = Number(item.point_2d[0]);
+        const v1 = Number(item.point_2d[1]);
+        if (Number.isFinite(v0) && v0 > maxFirst) maxFirst = v0;
+        if (Number.isFinite(v1) && v1 > maxSecond) maxSecond = v1;
+      }
+    }
+
+    let denomY = 1000;
+    let denomX = 1000;
+    if (maxFirst > 1015 || maxSecond > 1015) {
+      const imgW = scaleHint?.imageWidth ?? 0;
+      const imgH = scaleHint?.imageHeight ?? 0;
+      const pdfW = scaleHint?.pdfWidth ?? 0;
+      const pdfH = scaleHint?.pdfHeight ?? 0;
+      if (
+        imgW > 0 &&
+        imgH > 0 &&
+        maxFirst <= imgH * 1.05 &&
+        maxSecond <= imgW * 1.05
+      ) {
+        denomY = imgH;
+        denomX = imgW;
+      } else if (
+        pdfW > 0 &&
+        pdfH > 0 &&
+        maxFirst <= pdfH * 1.05 &&
+        maxSecond <= pdfW * 1.05
+      ) {
+        denomY = pdfH;
+        denomX = pdfW;
+      } else {
+        denomY = Math.max(1000, maxFirst);
+        denomX = Math.max(1000, maxSecond);
+      }
+    }
+
     const landmarks: ParsedModelLandmark[] = [];
     for (const item of rawItems) {
       let normX: number | null = null;
@@ -294,13 +355,19 @@ export function parseStructuredGeminiLandmarks(
         const rawY = Number(item.point_2d[0]);
         const rawX = Number(item.point_2d[1]);
         if (Number.isFinite(rawY) && Number.isFinite(rawX)) {
-          // Native Gemini 0..1000 [y, x] integers (also tolerate 0..1 floats if returned)
-          if (rawX <= 1.01 && rawY <= 1.01 && (rawX < 1 || rawY < 1)) {
+          // Native Gemini 0..1000 [y, x] integers (also tolerate 0..1 floats or detected pixel space)
+          if (
+            denomX === 1000 &&
+            denomY === 1000 &&
+            rawX <= 1.01 &&
+            rawY <= 1.01 &&
+            (rawX < 1 || rawY < 1)
+          ) {
             normX = rawX;
             normY = rawY;
           } else {
-            normX = rawX / 1000;
-            normY = rawY / 1000;
+            normX = rawX / denomX;
+            normY = rawY / denomY;
           }
         }
       } else if (item.pdf) {
@@ -313,6 +380,16 @@ export function parseStructuredGeminiLandmarks(
           } else if (px >= 0 && px <= 1000 && py >= 0 && py <= 1000) {
             normX = px / 1000;
             normY = py / 1000;
+          } else if (
+            scaleHint?.imageWidth &&
+            scaleHint?.imageHeight &&
+            px >= 0 &&
+            px <= scaleHint.imageWidth * 1.05 &&
+            py >= 0 &&
+            py <= scaleHint.imageHeight * 1.05
+          ) {
+            normX = px / scaleHint.imageWidth;
+            normY = py / scaleHint.imageHeight;
           }
         }
       }
@@ -376,10 +453,11 @@ export class RemoteGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
   async suggestPoints(
     request: GeorefSuggestionRequest
   ): Promise<GeorefSuggestion[]> {
-    // Strip non-serializable File object before JSON.stringify
+    // Strip non-serializable File/callback fields before JSON.stringify
     const {
       pdfFile: _pdfFile,
       extractedContext: _ctx,
+      onTargetRegionResolved: _onRegionResolved,
       ...serializable
     } = request;
     const response = await fetch(this.apiUrl, {
@@ -440,7 +518,15 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
 
     // 1. Exact embedded GeoPDF registration metadata takes priority when present
     if (context && context.embeddedGeoPoints.length >= 3) {
-      return context.embeddedGeoPoints.slice(0, 4).map((pt, idx) => ({
+      const geoPts = context.embeddedGeoPoints.slice(0, 4);
+      const geoBounds = computePointListBounds(geoPts.map((pt) => pt.map));
+      if (geoBounds) {
+        await request.onTargetRegionResolved?.({
+          displayName: 'Embedded GeoPDF area',
+          bounds: geoBounds
+        });
+      }
+      return geoPts.map((pt, idx) => ({
         id: nanoid(10),
         pdf: {
           x: roundCoord(pt.pdf.x),
@@ -483,11 +569,16 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
           contentParts,
           GEMINI_SCHEMA,
           GEMINI_TIMEOUT_MS,
-          { thinkingLevel: 'MEDIUM' }
+          { thinkingLevel: 'LOW' }
         );
 
       const { context: geoContext, landmarks: rawLandmarks } =
-        parseStructuredGeminiLandmarks(rawResponseText, request.page);
+        parseStructuredGeminiLandmarks(rawResponseText, request.page, {
+          imageWidth: context?.renderedWidth ?? request.imageWidth,
+          imageHeight: context?.renderedHeight ?? request.imageHeight,
+          pdfWidth,
+          pdfHeight
+        });
       const landmarks =
         excludedRegions.length > 0
           ? rawLandmarks.filter(
@@ -512,15 +603,20 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
       }
 
       const modelCluster = computeModelCoordinateCluster(landmarks);
+      const pdfTitleHints = extractJurisdictionHintFromTitleItems(
+        context?.titleTextCandidates ?? []
+      );
 
       // 2. Ground municipality/county/state and street intersections on real road geometry
       let jurisdiction = await this.geocoder.resolveJurisdiction({
-        municipality: geoContext.municipality,
-        county: geoContext.county,
-        state: geoContext.state,
+        municipality: geoContext.municipality || pdfTitleHints.municipality,
+        county: geoContext.county || pdfTitleHints.county,
+        state: geoContext.state || pdfTitleHints.state,
         country: geoContext.country || 'USA',
-        rawRegionText: geoContext.identified_region,
+        rawRegionText:
+          geoContext.identified_region || pdfTitleHints.rawRegionText,
         sourceName: request.sourceName ?? request.pdfFile?.name,
+        proximityHint: modelCluster?.center,
         viewportHint: {
           center: request.mapCenter,
           bounds: request.mapBounds
@@ -528,9 +624,15 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
       });
 
       const contextRegionLabel =
-        [geoContext.municipality, geoContext.county, geoContext.state]
+        [
+          geoContext.municipality || pdfTitleHints.municipality,
+          geoContext.county || pdfTitleHints.county,
+          geoContext.state || pdfTitleHints.state
+        ]
           .filter(Boolean)
-          .join(', ') || geoContext.identified_region;
+          .join(', ') ||
+        geoContext.identified_region ||
+        pdfTitleHints.rawRegionText;
 
       // If jurisdiction lookup failed or only echoed an unrelated map viewport while Gemini's
       // landmark coordinates cluster elsewhere, search road intersections around Gemini's cluster.
@@ -545,8 +647,16 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
           displayName: contextRegionLabel || 'Estimated map area',
           center: modelCluster.center,
           bbox: modelCluster.bbox,
+          focusBbox: modelCluster.focusBbox,
           source: 'model_estimate'
         };
+      }
+
+      if (jurisdiction && jurisdiction.source !== 'viewport') {
+        await request.onTargetRegionResolved?.({
+          displayName: contextRegionLabel || jurisdiction.displayName,
+          bounds: jurisdiction.focusBbox ?? jurisdiction.bbox
+        });
       }
 
       const intersectionQueries = landmarks
@@ -582,6 +692,7 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
           displayName: contextRegionLabel || jurisdiction.displayName,
           center: modelCluster.center,
           bbox: modelCluster.bbox,
+          focusBbox: modelCluster.focusBbox,
           source: 'model_estimate'
         };
         const retryGrounded = await this.geocoder.resolveIntersections(
@@ -592,6 +703,10 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
           groundedMap = retryGrounded;
           groundedGroupCount = countGroundedGroups(retryGrounded);
           jurisdiction = clusterJurisdiction;
+          await request.onTargetRegionResolved?.({
+            displayName: clusterJurisdiction.displayName,
+            bounds: clusterJurisdiction.focusBbox ?? clusterJurisdiction.bbox
+          });
         }
       }
 
@@ -703,9 +818,13 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
         });
 
       // Auto-recover if a model returned [x, y] instead of native [y, x]: swapping axes flips
-      // orientation (det < 0 -> det > 0) so a North-up grounded consensus cleanly validates it.
-      if (!consistent && groundedGroupCount >= 3) {
-        const transposedGroups = buildCandidateGroups(true, false, true);
+      // orientation (det < 0 -> det > 0) so a North-up consensus cleanly validates it.
+      if (!consistent && geoContext.north_up !== false) {
+        const transposedGroups = buildCandidateGroups(
+          true,
+          groundedGroupCount < 3,
+          true
+        );
         consistent = selectConsistentControlPoints(transposedGroups, {
           maxPoints: 4,
           expectedRotationDegrees: 0,
@@ -718,12 +837,26 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
       // try a relaxed geometric sanity check before giving up on affine filtering.
       if (!consistent) {
         const relaxedGroups = buildCandidateGroups(false, true, false);
-        consistent = selectConsistentControlPoints(relaxedGroups, {
-          maxPoints: 4,
-          pdfSpanHint,
-          inlierToleranceFraction: 0.1,
-          maxAnisotropy: 2.2
-        });
+        consistent =
+          selectConsistentControlPoints(relaxedGroups, {
+            maxPoints: 4,
+            pdfSpanHint,
+            inlierToleranceFraction: 0.1,
+            maxAnisotropy: 2.2
+          }) ??
+          (geoContext.north_up !== false
+            ? selectConsistentControlPoints(
+                buildCandidateGroups(true, true, false),
+                {
+                  maxPoints: 4,
+                  expectedRotationDegrees: 0,
+                  maxRotationDeviationDegrees: 30,
+                  pdfSpanHint,
+                  inlierToleranceFraction: 0.1,
+                  maxAnisotropy: 2.2
+                }
+              )
+            : null);
       }
 
       if (consistent && consistent.selected.length >= 3) {
@@ -734,8 +867,12 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
           meta: sel.metadata!
         }));
 
-        // 3. Zoomed high-DPI crop refinement on the PDF to snap onto exact road centerlines
-        if (request.pdfFile && finalPoints.some((pt) => pt.meta.grounded)) {
+        // 3. Zoomed high-DPI crop refinement on the PDF when pre-refinement residual warrants snapping
+        if (
+          request.pdfFile &&
+          consistent.rmsErrorMeters > 35 &&
+          finalPoints.some((pt) => pt.meta.grounded)
+        ) {
           finalPoints = await this.refinePdfPointsWithCrops(
             genAI,
             request.pdfFile,
@@ -845,10 +982,10 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
       ...FALLBACK_GEMINI_MODELS
     ].filter((m): m is string => Boolean(m));
     const modelsToTry = Array.from(new Set(orderedCandidates));
-    const thinkingLevel = options.thinkingLevel ?? 'MEDIUM';
+    const thinkingLevel = options.thinkingLevel ?? 'LOW';
 
     const startedAt = Date.now();
-    const maxTotalMs = Math.max(timeoutMs * 1.6, 65_000);
+    const maxTotalMs = Math.max(timeoutMs * 3.5, 110_000);
     let lastError: unknown;
     for (let modelIdx = 0; modelIdx < modelsToTry.length; modelIdx++) {
       const modelName = modelsToTry[modelIdx];
@@ -1049,7 +1186,7 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
 /**
  * Deterministic georeference suggestion adapter that uses embedded GeoPDF metadata
  * or vector PDF street-label crossings + road-network geocoding when available,
- * degrading gracefully to in-bounds viewport estimates otherwise.
+ * resolving and zooming to the PDF's municipality before falling back to area estimates.
  */
 export class HeuristicGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
   constructor(
@@ -1067,7 +1204,15 @@ export class HeuristicGeorefSuggestionAdapter implements GeorefSuggestionAdapter
 
     // 1. Embedded GeoPDF fast path
     if (context && context.embeddedGeoPoints.length >= 3) {
-      return context.embeddedGeoPoints.slice(0, 4).map((pt, idx) => ({
+      const geoPts = context.embeddedGeoPoints.slice(0, 4);
+      const geoBounds = computePointListBounds(geoPts.map((pt) => pt.map));
+      if (geoBounds) {
+        await request.onTargetRegionResolved?.({
+          displayName: 'Embedded GeoPDF area',
+          bounds: geoBounds
+        });
+      }
+      return geoPts.map((pt, idx) => ({
         id: nanoid(10),
         pdf: {
           x: roundCoord(pt.pdf.x),
@@ -1081,143 +1226,181 @@ export class HeuristicGeorefSuggestionAdapter implements GeorefSuggestionAdapter
       }));
     }
 
-    // 2. Vector street-label crossing + OSM road intersection solver (no AI key needed!)
-    if (context && context.streetTextItems.length >= 4) {
-      const crossings = inferVectorStreetCrossings(
-        context.streetTextItems,
-        pdfWidth,
-        pdfHeight,
-        14
-      );
+    const titleHint = extractJurisdictionHintFromTitleItems(
+      context?.titleTextCandidates ?? []
+    );
+    const sourceName = request.sourceName ?? request.pdfFile?.name;
+    const hasRegionSignal = Boolean(
+      titleHint.municipality ||
+      titleHint.county ||
+      titleHint.state ||
+      sourceName ||
+      (context && context.streetTextItems.length >= 4)
+    );
 
-      if (crossings.length >= 3) {
-        const rawTitle = context.titleTextCandidates.slice(0, 5).join(' ');
-        const jurisdiction = await this.geocoder.resolveJurisdiction({
-          rawRegionText: rawTitle,
-          sourceName: request.sourceName ?? request.pdfFile?.name,
+    const jurisdiction = hasRegionSignal
+      ? await this.geocoder.resolveJurisdiction({
+          municipality: titleHint.municipality,
+          county: titleHint.county,
+          state: titleHint.state,
+          country: 'USA',
+          rawRegionText: titleHint.rawRegionText,
+          sourceName,
           viewportHint: {
             center: request.mapCenter,
             bounds: request.mapBounds
           }
+        })
+      : null;
+
+    if (jurisdiction && jurisdiction.source !== 'viewport') {
+      await request.onTargetRegionResolved?.({
+        displayName: jurisdiction.displayName,
+        bounds: jurisdiction.focusBbox ?? jurisdiction.bbox
+      });
+    }
+
+    // 2. Vector street-label crossing + OSM road intersection solver (no AI key needed!)
+    if (context && context.streetTextItems.length >= 4 && jurisdiction) {
+      const crossings = inferVectorStreetCrossings(
+        context.streetTextItems,
+        pdfWidth,
+        pdfHeight,
+        16
+      );
+
+      if (crossings.length >= 3) {
+        const queries = crossings.map((c, idx) => ({
+          id: `vc-${idx}`,
+          street1: c.street1,
+          street2: c.street2
+        }));
+        const grounded = await this.geocoder.resolveIntersections(
+          queries,
+          jurisdiction
+        );
+
+        const groups: CandidateControlPointOption<{
+          label: string;
+          confidence: number;
+        }>[][] = [];
+
+        crossings.forEach((c, idx) => {
+          const hits = grounded.get(`vc-${idx}`) ?? [];
+          if (hits.length > 0) {
+            groups.push(
+              hits.map((h) => ({
+                pdf: c.pdf,
+                map: { lon: h.lon, lat: h.lat },
+                priorConfidence: h.confidence * 0.85,
+                metadata: {
+                  label: h.matchedNames,
+                  confidence: h.confidence * 0.82
+                }
+              }))
+            );
+          }
         });
 
-        if (jurisdiction) {
-          const queries = crossings.map((c, idx) => ({
-            id: `vc-${idx}`,
-            street1: c.street1,
-            street2: c.street2
+        const consistent = selectConsistentControlPoints(groups, {
+          maxPoints: 4,
+          pdfSpanHint: Math.max(pdfWidth, pdfHeight)
+        });
+
+        if (consistent && consistent.selected.length >= 3) {
+          return consistent.selected.map((sel) => ({
+            id: nanoid(10),
+            pdf: {
+              x: roundCoord(sel.pdf.x),
+              y: roundCoord(sel.pdf.y),
+              page: request.page
+            },
+            map: sel.map,
+            confidence: clamp01(sel.metadata?.confidence ?? 0.72),
+            rationale: `Vector street label crossing: ${sel.metadata?.label ?? ''}`,
+            provenance: 'vector_text',
+            identifiedRegion:
+              jurisdiction.source !== 'viewport'
+                ? jurisdiction.displayName
+                : undefined
           }));
-          const grounded = await this.geocoder.resolveIntersections(
-            queries,
-            jurisdiction
-          );
-
-          const groups: CandidateControlPointOption<{
-            label: string;
-            confidence: number;
-          }>[][] = [];
-
-          crossings.forEach((c, idx) => {
-            const hits = grounded.get(`vc-${idx}`) ?? [];
-            if (hits.length > 0) {
-              groups.push(
-                hits.map((h) => ({
-                  pdf: c.pdf,
-                  map: { lon: h.lon, lat: h.lat },
-                  priorConfidence: h.confidence * 0.85,
-                  metadata: {
-                    label: h.matchedNames,
-                    confidence: h.confidence * 0.82
-                  }
-                }))
-              );
-            }
-          });
-
-          const consistent = selectConsistentControlPoints(groups, {
-            maxPoints: 4,
-            pdfSpanHint: Math.max(pdfWidth, pdfHeight)
-          });
-
-          if (consistent && consistent.selected.length >= 3) {
-            return consistent.selected.map((sel) => ({
-              id: nanoid(10),
-              pdf: {
-                x: roundCoord(sel.pdf.x),
-                y: roundCoord(sel.pdf.y),
-                page: request.page
-              },
-              map: sel.map,
-              confidence: clamp01(sel.metadata?.confidence ?? 0.72),
-              rationale: `Vector street label crossing: ${sel.metadata?.label ?? ''}`,
-              provenance: 'vector_text',
-              identifiedRegion:
-                jurisdiction.source !== 'viewport'
-                  ? jurisdiction.displayName
-                  : undefined
-            }));
-          }
         }
       }
     }
 
-    // 3. Proportional in-bounds viewport placeholder fallback
-    const { mapCenter, mapBounds, page } = request;
-    const mapLonSpan = Math.max(mapBounds.east - mapBounds.west, 0.00001);
-    const mapLatSpan = Math.max(mapBounds.north - mapBounds.south, 0.00001);
+    // 3. Area-scoped placeholder fallback (uses resolved municipal focusBbox when available)
+    const { page } = request;
+    const namedJurisdiction =
+      jurisdiction && jurisdiction.source !== 'viewport' ? jurisdiction : null;
+    const targetMapBounds = namedJurisdiction
+      ? (namedJurisdiction.focusBbox ?? namedJurisdiction.bbox)
+      : request.mapBounds;
+    const targetMapCenter = namedJurisdiction
+      ? namedJurisdiction.center
+      : request.mapCenter;
+
+    const mapLonSpan = Math.max(
+      targetMapBounds.east - targetMapBounds.west,
+      0.00001
+    );
+    const mapLatSpan = Math.max(
+      targetMapBounds.north - targetMapBounds.south,
+      0.00001
+    );
+
+    const pdfFrame = computeActivePdfMapFrame(context, pdfWidth, pdfHeight);
+    const pdfLeft = roundCoord(
+      pdfFrame.minX + (pdfFrame.maxX - pdfFrame.minX) * 0.22
+    );
+    const pdfRight = roundCoord(
+      pdfFrame.minX + (pdfFrame.maxX - pdfFrame.minX) * 0.78
+    );
+    const pdfTop = roundCoord(
+      pdfFrame.minY + (pdfFrame.maxY - pdfFrame.minY) * 0.22
+    );
+    const pdfBottom = roundCoord(
+      pdfFrame.minY + (pdfFrame.maxY - pdfFrame.minY) * 0.78
+    );
+    const scopeLabel = namedJurisdiction
+      ? `in ${namedJurisdiction.displayName}`
+      : 'viewport placeholder';
 
     const templates = [
       {
-        pdf: {
-          x: roundCoord(pdfWidth * 0.22),
-          y: roundCoord(pdfHeight * 0.22)
-        },
+        pdf: { x: pdfLeft, y: pdfTop },
         map: {
-          lon: mapCenter.lon - mapLonSpan * 0.22,
-          lat: mapCenter.lat + mapLatSpan * 0.18
+          lon: targetMapCenter.lon - mapLonSpan * 0.22,
+          lat: targetMapCenter.lat + mapLatSpan * 0.18
         },
         confidence: 0.32,
-        rationale:
-          'Fallback estimate (upper-left viewport placeholder — adjust on PDF and map before confirming)'
+        rationale: `Fallback estimate (upper-left ${scopeLabel} — adjust on PDF and map before confirming)`
       },
       {
-        pdf: {
-          x: roundCoord(pdfWidth * 0.78),
-          y: roundCoord(pdfHeight * 0.22)
-        },
+        pdf: { x: pdfRight, y: pdfTop },
         map: {
-          lon: mapCenter.lon + mapLonSpan * 0.22,
-          lat: mapCenter.lat + mapLatSpan * 0.18
+          lon: targetMapCenter.lon + mapLonSpan * 0.22,
+          lat: targetMapCenter.lat + mapLatSpan * 0.18
         },
         confidence: 0.3,
-        rationale:
-          'Fallback estimate (upper-right viewport placeholder — adjust on PDF and map before confirming)'
+        rationale: `Fallback estimate (upper-right ${scopeLabel} — adjust on PDF and map before confirming)`
       },
       {
-        pdf: {
-          x: roundCoord(pdfWidth * 0.22),
-          y: roundCoord(pdfHeight * 0.78)
-        },
+        pdf: { x: pdfLeft, y: pdfBottom },
         map: {
-          lon: mapCenter.lon - mapLonSpan * 0.22,
-          lat: mapCenter.lat - mapLatSpan * 0.18
+          lon: targetMapCenter.lon - mapLonSpan * 0.22,
+          lat: targetMapCenter.lat - mapLatSpan * 0.18
         },
         confidence: 0.28,
-        rationale:
-          'Fallback estimate (lower-left viewport placeholder — adjust on PDF and map before confirming)'
+        rationale: `Fallback estimate (lower-left ${scopeLabel} — adjust on PDF and map before confirming)`
       },
       {
-        pdf: {
-          x: roundCoord(pdfWidth * 0.78),
-          y: roundCoord(pdfHeight * 0.78)
-        },
+        pdf: { x: pdfRight, y: pdfBottom },
         map: {
-          lon: mapCenter.lon + mapLonSpan * 0.22,
-          lat: mapCenter.lat - mapLatSpan * 0.18
+          lon: targetMapCenter.lon + mapLonSpan * 0.22,
+          lat: targetMapCenter.lat - mapLatSpan * 0.18
         },
         confidence: 0.26,
-        rationale:
-          'Fallback estimate (lower-right viewport placeholder — adjust on PDF and map before confirming)'
+        rationale: `Fallback estimate (lower-right ${scopeLabel} — adjust on PDF and map before confirming)`
       }
     ];
 
@@ -1238,7 +1421,8 @@ export class HeuristicGeorefSuggestionAdapter implements GeorefSuggestionAdapter
       map: template.map,
       confidence: template.confidence,
       rationale: template.rationale,
-      provenance: 'heuristic'
+      provenance: 'heuristic',
+      identifiedRegion: namedJurisdiction?.displayName
     }));
   }
 }
@@ -1477,6 +1661,69 @@ function pointInBbox(
 interface ModelCoordCluster {
   center: { lon: number; lat: number };
   bbox: { west: number; south: number; east: number; north: number };
+  focusBbox: { west: number; south: number; east: number; north: number };
+}
+
+function computePointListBounds(
+  points: ReadonlyArray<{ lon: number; lat: number }>
+): GeoBoundingBox | null {
+  const valid = points.filter(
+    (p) =>
+      Number.isFinite(p.lon) &&
+      Number.isFinite(p.lat) &&
+      Math.abs(p.lat) <= 90 &&
+      Math.abs(p.lon) <= 180 &&
+      !(p.lon === 0 && p.lat === 0)
+  );
+  if (valid.length === 0) return null;
+
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  for (const p of valid) {
+    if (p.lon < minLon) minLon = p.lon;
+    if (p.lon > maxLon) maxLon = p.lon;
+    if (p.lat < minLat) minLat = p.lat;
+    if (p.lat > maxLat) maxLat = p.lat;
+  }
+
+  const lonPad = Math.max(0.002, (maxLon - minLon) * 0.08);
+  const latPad = Math.max(0.0015, (maxLat - minLat) * 0.08);
+  return {
+    west: minLon - lonPad,
+    east: maxLon + lonPad,
+    south: minLat - latPad,
+    north: maxLat + latPad
+  };
+}
+
+function computeActivePdfMapFrame(
+  context: ExtractedPdfPageContext | null,
+  pdfWidth: number,
+  pdfHeight: number
+): { minX: number; minY: number; maxX: number; maxY: number } {
+  if (context && context.streetTextItems.length >= 4) {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const s of context.streetTextItems) {
+      if (s.x < minX) minX = s.x;
+      if (s.x > maxX) maxX = s.x;
+      if (s.y < minY) minY = s.y;
+      if (s.y > maxY) maxY = s.y;
+    }
+    if (maxX - minX >= pdfWidth * 0.25 && maxY - minY >= pdfHeight * 0.25) {
+      return {
+        minX: Math.max(0, minX - pdfWidth * 0.04),
+        maxX: Math.min(pdfWidth, maxX + pdfWidth * 0.04),
+        minY: Math.max(0, minY - pdfHeight * 0.04),
+        maxY: Math.min(pdfHeight, maxY + pdfHeight * 0.04)
+      };
+    }
+  }
+  return { minX: 0, minY: 0, maxX: pdfWidth, maxY: pdfHeight };
 }
 
 function computeModelCoordinateCluster(
@@ -1517,8 +1764,16 @@ function computeModelCoordinateCluster(
 
   const centerLon = (minLon + maxLon) / 2;
   const centerLat = (minLat + maxLat) / 2;
-  const halfLon = Math.min(0.45, Math.max(0.08, (maxLon - minLon) / 2 + 0.05));
-  const halfLat = Math.min(0.42, Math.max(0.07, (maxLat - minLat) / 2 + 0.045));
+  const halfLon = Math.min(0.45, Math.max(0.06, (maxLon - minLon) / 2 + 0.04));
+  const halfLat = Math.min(0.42, Math.max(0.05, (maxLat - minLat) / 2 + 0.035));
+  const focusHalfLon = Math.min(
+    0.35,
+    Math.max(0.008, (maxLon - minLon) / 2 + 0.005)
+  );
+  const focusHalfLat = Math.min(
+    0.32,
+    Math.max(0.007, (maxLat - minLat) / 2 + 0.004)
+  );
 
   return {
     center: { lon: centerLon, lat: centerLat },
@@ -1527,6 +1782,12 @@ function computeModelCoordinateCluster(
       east: centerLon + halfLon,
       south: centerLat - halfLat,
       north: centerLat + halfLat
+    },
+    focusBbox: {
+      west: centerLon - focusHalfLon,
+      east: centerLon + focusHalfLon,
+      south: centerLat - focusHalfLat,
+      north: centerLat + focusHalfLat
     }
   };
 }
@@ -1609,8 +1870,9 @@ function buildDegradedGeminiSuggestions(
     jurisdiction &&
     jurisdiction.source !== 'viewport'
   ) {
-    const lonSpan = jurisdiction.bbox.east - jurisdiction.bbox.west;
-    const latSpan = jurisdiction.bbox.north - jurisdiction.bbox.south;
+    const activeBounds = jurisdiction.focusBbox ?? jurisdiction.bbox;
+    const lonSpan = activeBounds.east - activeBounds.west;
+    const latSpan = activeBounds.north - activeBounds.south;
     for (const lm of landmarks) {
       const name =
         lm.street1 && lm.street2
@@ -1620,8 +1882,8 @@ function buildDegradedGeminiSuggestions(
         pdfX: roundCoord(lm.normX * pdfWidth),
         pdfY: roundCoord(lm.normY * pdfHeight),
         page: lm.page,
-        lon: jurisdiction.bbox.west + lm.normX * lonSpan,
-        lat: jurisdiction.bbox.north - lm.normY * latSpan,
+        lon: activeBounds.west + lm.normX * lonSpan,
+        lat: activeBounds.north - lm.normY * latSpan,
         confidence: 0.25,
         rationale: `Estimated landmark in ${regionLabel || jurisdiction.displayName} (road match unavailable — reposition on map before adding): ${name}`,
         provenance: 'gemini_estimated',

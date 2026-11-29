@@ -55,4 +55,19 @@ describe('ai_logger', () => {
 
     spy.mockRestore();
   });
+
+  it('redacts AQ.-prefixed Google AI Studio API keys', () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    logAiError(
+      'georef',
+      new Error('Auth failed for AQ.SyntheticTestToken0000000000000000000000')
+    );
+
+    const [, message] = spy.mock.calls[0];
+    expect(message).not.toContain('AQ.SyntheticTestToken');
+    expect(message).toContain('[redacted-api-key]');
+
+    spy.mockRestore();
+  });
 });

@@ -108,6 +108,9 @@ export function ControlPointsPanel({
   const [workspaceView] = useAtom(digitizerWorkspaceViewAtom);
   const [suggestions, setSuggestions] = useAtom(georefSuggestionsAtom);
   const [isSuggesting, setIsSuggesting] = useState(false);
+  const [pendingRegionName, setPendingRegionName] = useState<string | null>(
+    null
+  );
   const [suggestionError, setSuggestionError] = useState<string | null>(null);
   const [showSuggestions, setShowSuggestions] = useAtom(
     showGeorefSuggestionsAtom
@@ -132,6 +135,7 @@ export function ControlPointsPanel({
     if (lastPdfFileRef.current !== nextFile) {
       lastPdfFileRef.current = nextFile;
       setSuggestions([]);
+      setPendingRegionName(null);
       setSuggestionError(null);
     }
   }, [activePdf, setSuggestions]);
@@ -241,8 +245,10 @@ export function ControlPointsPanel({
     [suggestions]
   );
   const identifiedRegion = useMemo(
-    () => suggestions.find((s) => s.identifiedRegion)?.identifiedRegion ?? null,
-    [suggestions]
+    () =>
+      suggestions.find((s) => s.identifiedRegion)?.identifiedRegion ??
+      pendingRegionName,
+    [suggestions, pendingRegionName]
   );
   const usedHeuristicFallback = useMemo(
     () =>
@@ -369,35 +375,94 @@ export function ControlPointsPanel({
     setPlacementMode('awaiting_pdf');
   }
 
-  function fitMapToSuggestions(items: ReadonlyArray<GeorefSuggestion>): void {
-    if (!map || items.length === 0) return;
-    const bounds = new mapboxgl.LngLatBounds();
-    let validCount = 0;
-    for (const item of items) {
-      if (
+  function waitForMapMoveIfMoving(
+    mapInstance: mapboxgl.Map,
+    timeoutMs = 950
+  ): Promise<void> | undefined {
+    if (
+      typeof mapInstance.isMoving !== 'function' ||
+      !mapInstance.isMoving() ||
+      typeof mapInstance.once !== 'function'
+    ) {
+      return undefined;
+    }
+
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (typeof mapInstance.off === 'function') {
+          mapInstance.off('moveend', finish);
+        }
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      mapInstance.once('moveend', finish);
+    });
+  }
+
+  function zoomMapToGeoBounds(targetBounds: {
+    west: number;
+    south: number;
+    east: number;
+    north: number;
+  }): Promise<void> | undefined {
+    if (!map) return undefined;
+    if (
+      !Number.isFinite(targetBounds.west) ||
+      !Number.isFinite(targetBounds.south) ||
+      !Number.isFinite(targetBounds.east) ||
+      !Number.isFinite(targetBounds.north)
+    ) {
+      return undefined;
+    }
+
+    const bounds = new mapboxgl.LngLatBounds(
+      [targetBounds.west, targetBounds.south],
+      [targetBounds.east, targetBounds.north]
+    );
+    map.fitBounds(bounds, {
+      padding: 64,
+      maxZoom: 16,
+      duration: 750,
+      essential: true
+    });
+    return waitForMapMoveIfMoving(map);
+  }
+
+  function fitMapToSuggestions(
+    items: ReadonlyArray<GeorefSuggestion>
+  ): Promise<void> | undefined {
+    if (!map || items.length === 0) return undefined;
+    const validItems = items.filter(
+      (item) =>
         Number.isFinite(item.map.lon) &&
         Number.isFinite(item.map.lat) &&
         !(item.map.lon === 0 && item.map.lat === 0)
-      ) {
-        bounds.extend([item.map.lon, item.map.lat]);
-        validCount++;
-      }
-    }
-    if (validCount === 0) return;
-    if (validCount === 1) {
+    );
+    if (validItems.length === 0) return undefined;
+    if (validItems.length === 1) {
       map.flyTo({
-        center: [items[0].map.lon, items[0].map.lat],
+        center: [validItems[0].map.lon, validItems[0].map.lat],
         zoom: Math.max(map.getZoom(), 15),
+        duration: 750,
         essential: true
       });
-      return;
+      return waitForMapMoveIfMoving(map);
+    }
+    const bounds = new mapboxgl.LngLatBounds();
+    for (const item of validItems) {
+      bounds.extend([item.map.lon, item.map.lat]);
     }
     map.fitBounds(bounds, {
       padding: 72,
       maxZoom: 16,
-      duration: 900,
+      duration: 750,
       essential: true
     });
+    return waitForMapMoveIfMoving(map);
   }
 
   function focusSuggestion(suggestion: GeorefSuggestion): void {
@@ -419,6 +484,7 @@ export function ControlPointsPanel({
     try {
       setIsSuggesting(true);
       setSuggestionError(null);
+      setPendingRegionName(null);
 
       const center = map.getCenter();
       const bounds = map.getBounds();
@@ -443,6 +509,11 @@ export function ControlPointsPanel({
         setSuggestionError('Open a PDF before requesting AI suggestions');
         return;
       }
+
+      // Clear any previous markers before zooming so pins are never scattered on an unzoomed map.
+      setSuggestions([]);
+      let zoomedToTargetRegion = false;
+
       if (canvas) {
         const scale = Number(canvas.dataset.pdfScale) || 1;
         imageWidth = canvas.width;
@@ -509,18 +580,38 @@ export function ControlPointsPanel({
           sourceName: activePdf?.file.name,
           ...(excludedOnPage.length > 0
             ? { excludedRegions: excludedOnPage }
-            : {})
+            : {}),
+          onTargetRegionResolved: async ({
+            displayName,
+            bounds: targetBounds
+          }) => {
+            setPendingRegionName(displayName);
+            zoomedToTargetRegion = true;
+            const pendingZoom = zoomMapToGeoBounds(targetBounds);
+            if (pendingZoom) {
+              await pendingZoom;
+            }
+          }
         });
 
       const ordered = [...nextSuggestions].sort(
         (a, b) => b.confidence - a.confidence
       );
-      setSuggestions(ordered);
 
-      // Automatically pan/zoom the map to the matched region when grounded points are found
-      if (ordered.some((s) => s.provenance && s.provenance !== 'heuristic')) {
-        fitMapToSuggestions(ordered);
+      // Zoom the map to the matched quadrant FIRST and wait for camera motion to finish
+      // before placing S1–S4 preview markers onto the map.
+      const hasSpecificPoints = ordered.some(
+        (s) => s.provenance && s.provenance !== 'heuristic'
+      );
+      const hasMatchedRegion = ordered.some((s) => Boolean(s.identifiedRegion));
+      if (hasSpecificPoints || (!zoomedToTargetRegion && hasMatchedRegion)) {
+        const pendingZoom = fitMapToSuggestions(ordered);
+        if (pendingZoom) {
+          await pendingZoom;
+        }
       }
+
+      setSuggestions(ordered);
     } catch (error) {
       setSuggestionError(
         error instanceof Error
@@ -528,6 +619,7 @@ export function ControlPointsPanel({
           : 'Failed to generate AI suggestions'
       );
     } finally {
+      setPendingRegionName(null);
       setIsSuggesting(false);
     }
   }
@@ -717,7 +809,9 @@ export function ControlPointsPanel({
               {suggestions.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => fitMapToSuggestions(suggestions)}
+                  onClick={() => {
+                    void fitMapToSuggestions(suggestions);
+                  }}
                   disabled={!map}
                   className="px-2 py-1 text-[10px] rounded border border-gray-300 dark:border-gray-600 disabled:opacity-50"
                 >

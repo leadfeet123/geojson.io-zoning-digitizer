@@ -1,8 +1,10 @@
 import {
   classifyPdfTextItems,
   extractAndMergePdfTextItems,
+  extractJurisdictionHintFromTitleItems,
   inferVectorStreetCrossings,
   parseEmbeddedGeoPdfControlPoints,
+  type ExtractedPdfTextItem,
   type PdfViewportLike
 } from 'app/lib/pdf_georef_extractor';
 import { describe, expect, it } from 'vitest';
@@ -139,5 +141,97 @@ endobj
 
     expect(titleTextCandidates).toContain('GRANDVIEW HEIGHTS ZONING MAP');
     expect(streetTextItems.map((s) => s.text)).toEqual(['W FIRST AVE']);
+  });
+
+  it('recognizes AV avenue labels, filters table/callout headers, and parses clean municipality + county hints', () => {
+    const syntheticItems: ExtractedPdfTextItem[] = [
+      {
+        text: 'Grandview Heights',
+        x: 500,
+        y: 80,
+        normX: 500,
+        normY: 80,
+        fontSize: 36,
+        angleDegrees: 0
+      },
+      {
+        text: 'Zoning Map',
+        x: 500,
+        y: 120,
+        normX: 500,
+        normY: 120,
+        fontSize: 28,
+        angleDegrees: 0
+      },
+      {
+        text: 'Source: Franklin County Auditor',
+        x: 500,
+        y: 150,
+        normX: 500,
+        normY: 150,
+        fontSize: 16,
+        angleDegrees: 0
+      },
+      {
+        text: '1000 URLIN AVENUE CONDOMINIUM NUMBERS',
+        x: 200,
+        y: 700,
+        normX: 200,
+        normY: 700,
+        fontSize: 14,
+        angleDegrees: 0
+      },
+      // Oversized callout header containing a road suffix (>2x median 8pt street font)
+      {
+        text: 'Grandview Avenue',
+        x: 750,
+        y: 220,
+        normX: 750,
+        normY: 220,
+        fontSize: 22,
+        angleDegrees: 0
+      },
+      ...[
+        'GRANDVIEW AV',
+        'SIXTH AV',
+        'IDA AV',
+        'GLENN AV',
+        'FIRST AV',
+        'NORTHWEST BLVD',
+        'GOODALE BLVD',
+        'WYANDOTTE RD'
+      ].map((name, idx) => ({
+        text: name,
+        x: 250 + idx * 45,
+        y: 400,
+        normX: 250 + idx * 45,
+        normY: 400,
+        fontSize: 8,
+        angleDegrees: idx % 2 === 0 ? -90 : 0
+      })),
+      // Split curved street label word that happens to match a US state name
+      {
+        text: 'VIRGINIA',
+        x: 410,
+        y: 430,
+        normX: 410,
+        normY: 430,
+        fontSize: 7,
+        angleDegrees: -90
+      }
+    ];
+
+    const { titleTextCandidates, streetTextItems } =
+      classifyPdfTextItems(syntheticItems);
+    const streetNames = streetTextItems.map((s) => s.text);
+    expect(streetNames).toContain('GRANDVIEW AV');
+    expect(streetNames).toContain('SIXTH AV');
+    expect(streetNames).not.toContain('1000 URLIN AVENUE CONDOMINIUM NUMBERS');
+    expect(streetNames).not.toContain('Grandview Avenue');
+
+    const hint = extractJurisdictionHintFromTitleItems(titleTextCandidates);
+    expect(hint.municipality).toBe('Grandview Heights');
+    expect(hint.county).toBe('Franklin County');
+    expect(hint.state).toBeUndefined();
   });
 });

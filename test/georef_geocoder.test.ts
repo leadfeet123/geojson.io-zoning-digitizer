@@ -310,4 +310,65 @@ describe('georef_geocoder', () => {
     expect(intersections.get('lm0')![0].lon).toBeCloseTo(-88.2434, 5);
     expect(intersections.get('lm0')![0].lat).toBeCloseTo(40.1125, 5);
   });
+
+  it('excludes AV suffix from Overpass regex and computes tight focusBbox while prioritizing proximityHint over unrelated viewport', async () => {
+    const regex = buildOverpassStreetRegex([
+      { id: 'gvh1', street1: 'GRANDVIEW AV', street2: 'SIXTH AV' }
+    ]);
+    expect(regex).toContain('grandview');
+    expect(regex).not.toMatch(/(^|\|)av(\||$)/i);
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (new URL(url).hostname === 'nominatim.openstreetmap.org') {
+        return {
+          ok: true,
+          json: async () => [
+            // Homonym in Missouri near starting viewport
+            {
+              lat: '38.8858',
+              lon: '-94.5330',
+              display_name: 'Grandview, Jackson County, Missouri, USA',
+              category: 'boundary',
+              importance: 0.55,
+              boundingbox: ['38.84', '38.92', '-94.58', '-94.48']
+            },
+            // True target in Ohio near model coordinate cluster proximityHint
+            {
+              lat: '39.9819',
+              lon: '-83.0450',
+              display_name:
+                'Grandview Heights, Franklin County, Ohio, United States',
+              category: 'boundary',
+              importance: 0.41,
+              boundingbox: ['39.9690', '39.9920', '-83.0580', '-83.0310']
+            }
+          ]
+        } as Response;
+      }
+      return { ok: false, status: 404 } as Response;
+    });
+
+    const geocoder = new DefaultGeorefGeocoder('');
+    const resolved = await geocoder.resolveJurisdiction({
+      municipality: 'Grandview Heights',
+      county: 'Franklin County',
+      proximityHint: { lon: -83.044, lat: 39.981 },
+      viewportHint: {
+        center: { lon: -94.55, lat: 38.9 },
+        bounds: { west: -94.7, south: 38.75, east: -94.4, north: 39.05 }
+      }
+    });
+
+    expect(resolved).not.toBeNull();
+    expect(resolved!.displayName).toContain('Ohio');
+    expect(resolved!.focusBbox).toBeDefined();
+    // focusBbox stays tightly framed on Grandview Heights (~0.03 deg wide), narrower than the Overpass search bbox
+    expect(resolved!.focusBbox!.east - resolved!.focusBbox!.west).toBeLessThan(
+      0.04
+    );
+    expect(resolved!.focusBbox!.east - resolved!.focusBbox!.west).toBeLessThan(
+      resolved!.bbox.east - resolved!.bbox.west
+    );
+  });
 });

@@ -622,7 +622,7 @@ describe('georef_suggestion_adapter', () => {
     expect(firstCall.model).toBe('gemini-4-neon');
     expect(firstCall.generationConfig.temperature).toBeUndefined();
     expect(firstCall.generationConfig.thinkingConfig).toEqual({
-      thinkingLevel: 'MEDIUM'
+      thinkingLevel: 'LOW'
     });
     expect(secondCall.model).toBe('gemini-4-hydrogen');
     expect(suggestions).toHaveLength(3);
@@ -879,5 +879,185 @@ describe('georef_suggestion_adapter', () => {
     expect(suggestions.every((s) => !(s.pdf.x <= 250 && s.pdf.y >= 500))).toBe(
       true
     );
+  });
+
+  it('normalizes image-pixel point_2d coordinates (>1000) and invokes onTargetRegionResolved with tight focusBbox', async () => {
+    // Model returns pixel coordinates on a 1600x1200 image instead of 0..1000
+    generateContentMock.mockResolvedValueOnce({
+      response: {
+        text: () =>
+          JSON.stringify({
+            geographic_context: {
+              municipality: 'Grandview Heights',
+              county: 'Franklin County',
+              state: 'OH',
+              country: 'USA',
+              identified_region: 'Grandview Heights, OH',
+              north_up: true
+            },
+            landmarks: [
+              {
+                street_1: 'Grandview Av',
+                street_2: 'First Av',
+                point_2d: [360, 800], // y=360/1200 (0.30), x=800/1600 (0.50)
+                approximate_lon: -83.045,
+                approximate_lat: 39.985,
+                confidence: 0.88,
+                rationale: 'Grandview & First'
+              },
+              {
+                street_1: 'Northwest Blvd',
+                street_2: 'Sixth Av',
+                point_2d: [180, 1280], // x=1280 > 1000! Previously dropped!
+                approximate_lon: -83.038,
+                approximate_lat: 39.991,
+                confidence: 0.86,
+                rationale: 'Northwest & Sixth'
+              },
+              {
+                street_1: 'Goodale Blvd',
+                street_2: 'Urlin Av',
+                point_2d: [1080, 320], // y=1080 > 1000! Previously dropped!
+                approximate_lon: -83.055,
+                approximate_lat: 39.972,
+                confidence: 0.84,
+                rationale: 'Goodale & Urlin'
+              }
+            ]
+          })
+      }
+    });
+
+    const resolvedRegions: Array<{
+      displayName: string;
+      bounds: { west: number; south: number; east: number; north: number };
+    }> = [];
+
+    const mockGeocoder: GeorefGeocoder = {
+      resolveJurisdiction: vi.fn(async () => ({
+        displayName: 'Grandview Heights, Franklin County, Ohio, United States',
+        center: { lon: -83.045, lat: 39.982 },
+        bbox: { west: -83.1, south: 39.93, east: -82.99, north: 40.03 },
+        focusBbox: {
+          west: -83.06,
+          south: 39.968,
+          east: -83.03,
+          north: 39.994
+        },
+        source: 'nominatim' as const
+      })),
+      resolveIntersections: vi.fn(async () => new Map())
+    };
+
+    const adapter = new GeminiGeorefSuggestionAdapter(
+      'test-key',
+      undefined,
+      mockGeocoder
+    );
+
+    const suggestions = await adapter.suggestPoints({
+      page: 1,
+      mapCenter: { lon: -83.0, lat: 39.96 },
+      mapBounds: { west: -83.2, south: 39.85, east: -82.8, north: 40.1 },
+      imageWidth: 1600,
+      imageHeight: 1200,
+      pdfPageWidth: 3456,
+      pdfPageHeight: 2592,
+      onTargetRegionResolved: (region) => {
+        resolvedRegions.push(region);
+      }
+    });
+
+    expect(resolvedRegions).toHaveLength(1);
+    expect(resolvedRegions[0].bounds).toEqual({
+      west: -83.06,
+      south: 39.968,
+      east: -83.03,
+      north: 39.994
+    });
+
+    // All 3 pixel-space landmarks were preserved (NOT dropped into 4 corner placeholders!)
+    expect(suggestions).toHaveLength(3);
+    expect(suggestions.every((s) => s.provenance === 'gemini_estimated')).toBe(
+      true
+    );
+    // x = (1280 / 1600) * 3456 = 2764.8, y = (180 / 1200) * 2592 = 388.8
+    expect(
+      suggestions.some(
+        (s) => Math.abs(s.pdf.x - 2764.8) < 1 && Math.abs(s.pdf.y - 388.8) < 1
+      )
+    ).toBe(true);
+  });
+
+  it('recovers from [x, y] axis swap on North-up maps even when Overpass road grounding returns 0 matches', async () => {
+    // Model returns [x, y] instead of [y, x], and road geocoder is offline
+    generateContentMock.mockResolvedValueOnce({
+      response: {
+        text: () =>
+          JSON.stringify({
+            geographic_context: {
+              municipality: 'Grandview Heights',
+              state: 'OH',
+              country: 'USA',
+              north_up: true
+            },
+            landmarks: [
+              {
+                street_1: 'W First Av',
+                street_2: 'Cambridge Blvd',
+                point_2d: [150, 200], // intended x=150 (west), y=200 (north)
+                approximate_lon: -83.056,
+                approximate_lat: 39.988,
+                confidence: 0.85,
+                rationale: 'NW'
+              },
+              {
+                street_1: 'E Fifth Av',
+                street_2: 'oda Av',
+                point_2d: [850, 220], // intended x=850 (east), y=220 (north)
+                approximate_lon: -83.034,
+                approximate_lat: 39.987,
+                confidence: 0.85,
+                rationale: 'NE'
+              },
+              {
+                street_1: 'Goodale Blvd',
+                street_2: 'Grandview Av',
+                point_2d: [500, 860], // intended x=500 (mid), y=860 (south)
+                approximate_lon: -83.045,
+                approximate_lat: 39.971,
+                confidence: 0.85,
+                rationale: 'South'
+              }
+            ]
+          })
+      }
+    });
+
+    const offlineGeocoder: GeorefGeocoder = {
+      resolveJurisdiction: vi.fn(async () => null),
+      resolveIntersections: vi.fn(async () => new Map())
+    };
+
+    const adapter = new GeminiGeorefSuggestionAdapter(
+      'test-key',
+      undefined,
+      offlineGeocoder
+    );
+
+    const suggestions = await adapter.suggestPoints({
+      page: 1,
+      mapCenter: { lon: -83.0, lat: 39.96 },
+      mapBounds: { west: -83.2, south: 39.85, east: -82.8, north: 40.1 },
+      pdfPageWidth: 1000,
+      pdfPageHeight: 1000
+    });
+
+    expect(suggestions).toHaveLength(3);
+    const ne = suggestions.find((s) => s.rationale.includes('NE'));
+    expect(ne).toBeDefined();
+    // Swapped back to x=850, y=220 rather than transposed x=220, y=850
+    expect(ne!.pdf.x).toBeCloseTo(850, 1);
+    expect(ne!.pdf.y).toBeCloseTo(220, 1);
   });
 });

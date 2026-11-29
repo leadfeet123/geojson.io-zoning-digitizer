@@ -18,8 +18,10 @@ const OVERPASS_ENDPOINTS = [
 const GENERIC_OVERPASS_STOPWORDS = new Set([
   'street',
   'st',
+  'str',
   'avenue',
   'ave',
+  'av',
   'road',
   'rd',
   'boulevard',
@@ -49,6 +51,15 @@ const GENERIC_OVERPASS_STOPWORDS = new Set([
   'fwy',
   'turnpike',
   'tpke',
+  'pike',
+  'terrace',
+  'ter',
+  'alley',
+  'aly',
+  'plaza',
+  'plz',
+  'square',
+  'sq',
   'trail',
   'trl',
   'way',
@@ -56,6 +67,7 @@ const GENERIC_OVERPASS_STOPWORDS = new Set([
   'us',
   'sr',
   'cr',
+  'sh',
   'railroad',
   'railway',
   'rail',
@@ -231,6 +243,8 @@ export interface GeographicRegionHint {
   country?: string;
   rawRegionText?: string;
   sourceName?: string;
+  /** Optional coordinate hint (such as AI landmark cluster) preferred over an unzoomed viewport. */
+  proximityHint?: LonLatCoordinate;
   viewportHint?: {
     center: LonLatCoordinate;
     bounds: GeoBoundingBox;
@@ -241,7 +255,10 @@ export interface GeographicRegionHint {
 export interface ResolvedJurisdiction {
   displayName: string;
   center: LonLatCoordinate;
+  /** Padded search bounding box used for road-network intersection queries. */
   bbox: GeoBoundingBox;
+  /** Tight municipal/quadrant bounding box used for map camera framing and fallback bounds. */
+  focusBbox?: GeoBoundingBox;
   source: 'nominatim' | 'mapbox' | 'viewport' | 'model_estimate';
 }
 
@@ -1000,11 +1017,11 @@ export function buildJurisdictionSearchQueries(
     if (!sanitized) return '';
     const cleaned = sanitized
       .replace(
-        /\b(official|zoning|district|districts|comprehensive|land\s+use|future|general|plan|map|maps|ordinance|amended|revised|draft|adopted|page|sheet)\b/gi,
+        /\b(official|zoning|district|districts|classifications?|comprehensive|land\s+use|future|general|plan|map|maps|ordinance|amended|revised|draft|adopted|page|sheet|source|auditor|prepared|department|january|february|march|april|may|june|july|august|september|october|november|december)\b/gi,
         ' '
       )
       .replace(/\b(19|20)\d{2}\b/g, ' ')
-      .replace(/[_\-()/]+/g, ' ')
+      .replace(/[_\-:()/]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
     return sanitizeRegionValue(cleaned);
@@ -1052,14 +1069,15 @@ export function buildJurisdictionSearchQueries(
     pushUnique([cleanedRegion]);
   }
 
-  if (queries.length === 0 && hint.sourceName) {
+  if (hint.sourceName) {
     const fromFile = cleanPart(hint.sourceName.replace(/\.pdf$/i, ''));
     if (fromFile.length >= 3) {
+      pushUnique([fromFile, state, country]);
       pushUnique([fromFile]);
     }
   }
 
-  return queries.slice(0, 4);
+  return queries.slice(0, 5);
 }
 
 function normalizeStateToken(state?: string): string[] {
@@ -1094,12 +1112,31 @@ function normalizeStateToken(state?: string): string[] {
   return [cleaned];
 }
 
+function buildTightFocusBbox(raw: GeoBoundingBox): GeoBoundingBox {
+  const lonSpan = Math.max(0.008, raw.east - raw.west);
+  const latSpan = Math.max(0.007, raw.north - raw.south);
+  const lonPad = Math.max(0.003, lonSpan * 0.08);
+  const latPad = Math.max(0.0025, latSpan * 0.08);
+
+  const centerLon = (raw.west + raw.east) / 2;
+  const centerLat = (raw.south + raw.north) / 2;
+  const halfLon = Math.min(0.35, lonSpan / 2 + lonPad);
+  const halfLat = Math.min(0.32, latSpan / 2 + latPad);
+
+  return {
+    west: centerLon - halfLon,
+    east: centerLon + halfLon,
+    south: centerLat - halfLat,
+    north: centerLat + halfLat
+  };
+}
+
 function expandJurisdictionBbox(raw: GeoBoundingBox): GeoBoundingBox {
   const lonSpan = Math.max(0.01, raw.east - raw.west);
   const latSpan = Math.max(0.01, raw.north - raw.south);
-  // Pad by 25% (at least ~3.8 km) to capture fringe/extraterritorial intersections, capped to ~95 km span
-  const lonPad = Math.max(0.035, lonSpan * 0.25);
-  const latPad = Math.max(0.032, latSpan * 0.25);
+  // Pad by 25% (at least ~2.5 km) to capture fringe/border intersections, capped to ~95 km span
+  const lonPad = Math.max(0.024, lonSpan * 0.25);
+  const latPad = Math.max(0.022, latSpan * 0.25);
 
   const centerLon = (raw.west + raw.east) / 2;
   const centerLat = (raw.south + raw.north) / 2;
@@ -1171,6 +1208,7 @@ interface NominatimItem {
   boundingbox?: [string, string, string, string];
   type?: string;
   class?: string;
+  category?: string;
   importance?: number;
   address?: Record<string, string>;
 }
@@ -1218,6 +1256,7 @@ function formatShortJurisdictionContext(
  */
 export class DefaultGeorefGeocoder implements GeorefGeocoder {
   private readonly jurisdictionCache = new Map<string, ResolvedJurisdiction>();
+  private readonly overpassCache = new Map<string, OsmRoadWay[]>();
 
   constructor(private readonly mapboxToken: string = env.MAPBOX_TOKEN ?? '') {}
 
@@ -1241,8 +1280,26 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
         ? hint.viewportHint.center
         : null;
 
+    const validProximityHint =
+      hint.proximityHint &&
+      Number.isFinite(hint.proximityHint.lon) &&
+      Number.isFinite(hint.proximityHint.lat) &&
+      !(
+        Math.abs(hint.proximityHint.lon) < 0.05 &&
+        Math.abs(hint.proximityHint.lat) < 0.05
+      )
+        ? hint.proximityHint
+        : null;
+
+    const biasCenter = validProximityHint ?? localViewportCenter;
+
     for (const query of queries) {
-      const cached = this.jurisdictionCache.get(query);
+      const cacheKey = `${query}|${stateMatchers[0] ?? ''}|${countyLower}|${
+        biasCenter
+          ? `${biasCenter.lon.toFixed(2)},${biasCenter.lat.toFixed(2)}`
+          : ''
+      }`;
+      const cached = this.jurisdictionCache.get(cacheKey);
       if (cached) return cached;
 
       // Prefer Mapbox Geocoding v6 first when a token is configured (fast & CORS/UA-safe in browsers),
@@ -1252,10 +1309,10 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
           query,
           stateMatchers,
           countyLower,
-          localViewportCenter
+          biasCenter
         );
         if (mapboxResult) {
-          this.jurisdictionCache.set(query, mapboxResult);
+          this.jurisdictionCache.set(cacheKey, mapboxResult);
           return mapboxResult;
         }
       }
@@ -1264,10 +1321,10 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
         query,
         stateMatchers,
         countyLower,
-        localViewportCenter
+        biasCenter
       );
       if (nominatimResult) {
-        this.jurisdictionCache.set(query, nominatimResult);
+        this.jurisdictionCache.set(cacheKey, nominatimResult);
         return nominatimResult;
       }
     }
@@ -1277,6 +1334,7 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
         displayName: 'Current map viewport',
         center: localViewportCenter,
         bbox: expandJurisdictionBbox(hint.viewportHint.bounds),
+        focusBbox: hint.viewportHint.bounds,
         source: 'viewport'
       };
     }
@@ -1319,14 +1377,18 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
     query: string,
     stateMatchers: string[],
     countyLower: string,
-    localViewportCenter: LonLatCoordinate | null
+    biasCenter: LonLatCoordinate | null
   ): Promise<ResolvedJurisdiction | null> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), GEOCODER_TIMEOUT_MS);
     try {
       const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=5&q=${encodeURIComponent(query)}`;
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (typeof window === 'undefined') {
+        headers['User-Agent'] = 'geojson.io-zoning-digitizer/1.0';
+      }
       const res = await fetch(url, {
-        headers: { Accept: 'application/json' },
+        headers,
         signal: controller.signal
       });
       if (!res.ok) return null;
@@ -1353,13 +1415,14 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
         }
 
         let score = (item.importance ?? 0.4) * 10;
-        if (item.class === 'boundary' || item.class === 'place') score += 5;
+        const itemCategory = item.category ?? item.class;
+        if (itemCategory === 'boundary' || itemCategory === 'place') score += 5;
         if (countyLower && text.includes(countyLower)) score += 4;
-        if (localViewportCenter) {
+        if (biasCenter) {
           const distKm =
-            haversineDistanceMeters({ lon, lat }, localViewportCenter) / 1000;
-          if (distKm < 50) score += 3;
-          else if (distKm < 150) score += 1;
+            haversineDistanceMeters({ lon, lat }, biasCenter) / 1000;
+          if (distKm < 50) score += 4;
+          else if (distKm < 150) score += 1.5;
         }
 
         if (!best || score > best.score) {
@@ -1371,25 +1434,26 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
       const lat = Number(best.item.lat);
       const lon = Number(best.item.lon);
       const rawBbox = best.item.boundingbox;
-      const bbox: GeoBoundingBox =
+      const baseBounds: GeoBoundingBox =
         rawBbox && rawBbox.length === 4
-          ? expandJurisdictionBbox({
+          ? {
               south: Number(rawBbox[0]),
               north: Number(rawBbox[1]),
               west: Number(rawBbox[2]),
               east: Number(rawBbox[3])
-            })
-          : expandJurisdictionBbox({
-              west: lon - 0.06,
-              east: lon + 0.06,
-              south: lat - 0.05,
-              north: lat + 0.05
-            });
+            }
+          : {
+              west: lon - 0.03,
+              east: lon + 0.03,
+              south: lat - 0.025,
+              north: lat + 0.025
+            };
 
       return {
         displayName: best.item.display_name ?? query,
         center: { lon, lat },
-        bbox,
+        bbox: expandJurisdictionBbox(baseBounds),
+        focusBbox: buildTightFocusBbox(baseBounds),
         source: 'nominatim'
       };
     } catch {
@@ -1403,13 +1467,13 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
     query: string,
     stateMatchers: string[],
     countyLower: string,
-    localViewportCenter: LonLatCoordinate | null
+    biasCenter: LonLatCoordinate | null
   ): Promise<ResolvedJurisdiction | null> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), GEOCODER_TIMEOUT_MS);
     try {
-      const proximityParam = localViewportCenter
-        ? `&proximity=${localViewportCenter.lon},${localViewportCenter.lat}`
+      const proximityParam = biasCenter
+        ? `&proximity=${biasCenter.lon},${biasCenter.lat}`
         : '';
       const url = `https://api.mapbox.com/search/geocode/v6/forward?q=${encodeURIComponent(query)}&types=place,locality,district,postcode&limit=5${proximityParam}&access_token=${encodeURIComponent(this.mapboxToken)}`;
       const res = await fetch(url, { signal: controller.signal });
@@ -1451,25 +1515,26 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
         }
 
         const rawBbox = feat.bbox;
-        const bbox =
+        const baseBounds: GeoBoundingBox =
           rawBbox && rawBbox.length === 4
-            ? expandJurisdictionBbox({
+            ? {
                 west: rawBbox[0],
                 south: rawBbox[1],
                 east: rawBbox[2],
                 north: rawBbox[3]
-              })
-            : expandJurisdictionBbox({
-                west: lon - 0.06,
-                east: lon + 0.06,
-                south: lat - 0.05,
-                north: lat + 0.05
-              });
+              }
+            : {
+                west: lon - 0.03,
+                east: lon + 0.03,
+                south: lat - 0.025,
+                north: lat + 0.025
+              };
 
         return {
           displayName: label,
           center: { lon, lat },
-          bbox,
+          bbox: expandJurisdictionBbox(baseBounds),
+          focusBbox: buildTightFocusBbox(baseBounds),
           source: 'mapbox'
         };
       }
@@ -1498,16 +1563,24 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
       ? `way["railway"~"^(rail|light_rail|subway|tram)$"][~"^(name|ref)$"~"${regex}",i](${bboxStr});`
       : '';
     const overpassQl = `[out:json][timeout:14];(way["highway"][~"^(name|ref|alt_name|official_name)$"~"${regex}",i](${bboxStr});${railClause});out body geom;`;
+    const cachedWays = this.overpassCache.get(overpassQl);
+    if (cachedWays) {
+      return cachedWays;
+    }
 
     for (const endpoint of OVERPASS_ENDPOINTS) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), OVERPASS_TIMEOUT_MS);
       try {
+        const overpassHeaders: Record<string, string> = {
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'
+        };
+        if (typeof window === 'undefined') {
+          overpassHeaders['User-Agent'] = 'geojson.io-zoning-digitizer/1.0';
+        }
         const res = await fetch(endpoint, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'
-          },
+          headers: overpassHeaders,
           body: `data=${encodeURIComponent(overpassQl)}`,
           signal: controller.signal
         });
@@ -1515,6 +1588,15 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
 
         const payload = (await res.json()) as { elements?: OsmRoadWay[] };
         if (Array.isArray(payload.elements)) {
+          if (payload.elements.length > 0) {
+            if (this.overpassCache.size >= 16) {
+              const oldestKey = this.overpassCache.keys().next().value;
+              if (oldestKey !== undefined) {
+                this.overpassCache.delete(oldestKey);
+              }
+            }
+            this.overpassCache.set(overpassQl, payload.elements);
+          }
           return payload.elements;
         }
       } catch {

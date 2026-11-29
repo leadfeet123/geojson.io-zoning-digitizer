@@ -7,7 +7,7 @@ import type PMap from 'app/lib/pmap';
 import { createStore, Provider } from 'jotai';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { controlPointsAtom } from 'state/control_points';
+import { controlPointsAtom, georefSuggestionsAtom } from 'state/control_points';
 import { activePdfPageAtom } from 'state/digitizer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -209,6 +209,161 @@ describe('ControlPointsPanel georef suggestions', () => {
     expect(container.textContent).toContain(
       'Open a PDF before requesting AI suggestions'
     );
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it('zooms the map to the resolved target quadrant and waits for moveend before placing suggestion markers', async () => {
+    const store = createStore();
+    store.set(activePdfPageAtom, 1);
+    // Pre-populate stale suggestions to verify they are cleared before zooming
+    store.set(georefSuggestionsAtom, [
+      {
+        id: 'stale-1',
+        pdf: { x: 100, y: 100, page: 1 },
+        map: { lon: -83.1, lat: 40.0 },
+        confidence: 0.3,
+        rationale: 'Stale corner',
+        provenance: 'heuristic'
+      }
+    ]);
+
+    pdfCanvas = document.createElement('canvas');
+    pdfCanvas.width = 1728;
+    pdfCanvas.height = 1296;
+    pdfCanvas.dataset.pdfPage = '1';
+    pdfCanvas.dataset.pdfScale = '0.5';
+    pdfCanvas.dataset.pdfPageWidth = '3456';
+    pdfCanvas.dataset.pdfPageHeight = '2592';
+    vi.spyOn(pdfCanvas, 'toDataURL').mockReturnValue(
+      'data:image/jpeg;base64,AAAA'
+    );
+    document.body.appendChild(pdfCanvas);
+
+    let moving = false;
+    const moveEndCallbacks: Array<() => void> = [];
+    const fitBoundsMock = vi.fn(() => {
+      moving = true;
+    });
+    const onceMock = vi.fn((event: string, cb: () => void) => {
+      if (event === 'moveend') {
+        moveEndCallbacks.push(cb);
+      }
+    });
+
+    const fakeMap = {
+      getCenter: () => ({ lng: -83.0007, lat: 39.9612 }),
+      getBounds: () => ({
+        getWest: () => -83.2,
+        getSouth: () => 39.85,
+        getEast: () => -82.8,
+        getNorth: () => 40.1
+      }),
+      getZoom: () => 11,
+      isMoving: () => moving,
+      fitBounds: fitBoundsMock,
+      flyTo: vi.fn(),
+      getCanvas: () => document.createElement('canvas'),
+      once: onceMock,
+      off: vi.fn()
+    };
+
+    vi.spyOn(
+      defaultGeorefSuggestionAdapter,
+      'suggestPoints'
+    ).mockImplementation(async (req) => {
+      await req.onTargetRegionResolved?.({
+        displayName: 'Grandview Heights, Franklin County, Ohio, United States',
+        bounds: {
+          west: -83.0607,
+          south: 39.968,
+          east: -83.0179,
+          north: 39.9918
+        }
+      });
+
+      return [
+        {
+          id: 'gvh-1',
+          pdf: { x: 2264.1, y: 1534.3, page: 1 },
+          map: { lon: -83.03374, lat: 39.97646 },
+          confidence: 0.88,
+          rationale: 'Verified intersection: Thomas Rd & Burr Av',
+          provenance: 'gemini_grounded',
+          identifiedRegion:
+            'Grandview Heights, Franklin County, Ohio, United States'
+        },
+        {
+          id: 'gvh-2',
+          pdf: { x: 1855.5, y: 117.0, page: 1 },
+          map: { lon: -83.03891, lat: 39.98996 },
+          confidence: 0.86,
+          rationale: 'Verified intersection: Meadow Rd & W 6th Av',
+          provenance: 'gemini_grounded',
+          identifiedRegion:
+            'Grandview Heights, Franklin County, Ohio, United States'
+        }
+      ];
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <Provider store={store}>
+          <MapContext.Provider value={{ map: fakeMap } as unknown as PMap}>
+            <ControlPointsPanel />
+          </MapContext.Provider>
+        </Provider>
+      );
+    });
+
+    const toggleBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button')
+    ).find((btn) => btn.textContent?.includes('Show AI Suggestion'));
+    act(() => {
+      toggleBtn!.click();
+    });
+
+    const suggestBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button')
+    ).find((btn) => btn.textContent?.includes('Suggest Points'));
+
+    await act(async () => {
+      suggestBtn!.click();
+      await Promise.resolve();
+    });
+
+    // Step 1: Stale markers were cleared immediately and map started zooming to Grandview Heights BEFORE any S1..S4 markers are placed
+    expect(store.get(georefSuggestionsAtom)).toEqual([]);
+    expect(fitBoundsMock).toHaveBeenCalledTimes(1);
+    expect(moveEndCallbacks).toHaveLength(1);
+
+    // Complete first zoom (jurisdiction bounds) -> triggers exact quadrant zoom on the matched intersections, still BEFORE markers mount
+    await act(async () => {
+      moving = false;
+      moveEndCallbacks.shift()!();
+      await Promise.resolve();
+    });
+
+    expect(fitBoundsMock).toHaveBeenCalledTimes(2);
+    expect(store.get(georefSuggestionsAtom)).toEqual([]);
+    expect(moveEndCallbacks).toHaveLength(1);
+
+    // Complete quadrant zoom -> NOW suggestion markers are placed onto the zoomed map
+    await act(async () => {
+      moving = false;
+      moveEndCallbacks.shift()!();
+      await Promise.resolve();
+    });
+
+    const placed = store.get(georefSuggestionsAtom);
+    expect(placed).toHaveLength(2);
+    expect(placed[0].id).toBe('gvh-1');
 
     act(() => {
       root.unmount();
