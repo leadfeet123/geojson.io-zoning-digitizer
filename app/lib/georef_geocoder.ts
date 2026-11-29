@@ -5,14 +5,73 @@ import {
 } from 'app/lib/transform_engine';
 
 const GEOCODER_TIMEOUT_MS = 8_000;
-const OVERPASS_TIMEOUT_MS = 9_000;
+const OVERPASS_TIMEOUT_MS = 15_000;
 const INTERSECTION_CLUSTER_RADIUS_METERS = 55;
-const NEAR_JUNCTION_TOLERANCE_METERS = 18;
+const NEAR_JUNCTION_TOLERANCE_METERS = 35;
 
 const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
-  'https://overpass.kumi.systems/api/interpreter'
+  'https://overpass.private.coffee/api/interpreter',
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
 ];
+
+const GENERIC_OVERPASS_STOPWORDS = new Set([
+  'street',
+  'st',
+  'avenue',
+  'ave',
+  'road',
+  'rd',
+  'boulevard',
+  'blvd',
+  'drive',
+  'dr',
+  'lane',
+  'ln',
+  'court',
+  'ct',
+  'place',
+  'pl',
+  'circle',
+  'cir',
+  'parkway',
+  'pkwy',
+  'highway',
+  'hwy',
+  'route',
+  'rte',
+  'state',
+  'county',
+  'interstate',
+  'expressway',
+  'expy',
+  'freeway',
+  'fwy',
+  'turnpike',
+  'tpke',
+  'trail',
+  'trl',
+  'way',
+  'loop',
+  'us',
+  'sr',
+  'cr',
+  'railroad',
+  'railway',
+  'rail',
+  'tracks',
+  'track',
+  'line',
+  'north',
+  'south',
+  'east',
+  'west',
+  'old',
+  'new'
+]);
+
+const RAILWAY_HINT_REGEX =
+  /\b(rr|rail|railroad|railway|amtrak|bnsf|csx|metra|union\s+pacific|norfolk\s+southern|canadian\s+national|tracks?)\b/i;
 
 const US_STATE_ABBR_TO_NAME: Record<string, string> = {
   al: 'alabama',
@@ -183,7 +242,7 @@ export interface ResolvedJurisdiction {
   displayName: string;
   center: LonLatCoordinate;
   bbox: GeoBoundingBox;
-  source: 'nominatim' | 'mapbox' | 'viewport';
+  source: 'nominatim' | 'mapbox' | 'viewport' | 'model_estimate';
 }
 
 /** Pair of intersecting streets/highways to locate in real-world coordinates. */
@@ -417,13 +476,19 @@ function matchWayScore(
       for (const qr of q.routes) {
         for (const wr of w.routes) {
           if (qr.number === wr.number) {
-            const networkCompatible =
+            const exactNetwork =
               qr.network === 'any' ||
               wr.network === 'any' ||
-              qr.network === wr.network ||
-              (qr.network === 'sr' && wr.network === 'us');
-            if (networkCompatible) {
+              qr.network === wr.network;
+            const compatibleHighway =
+              (qr.network === 'sr' && wr.network === 'us') ||
+              (qr.network === 'us' && wr.network === 'sr') ||
+              (qr.network === 'sr' && wr.network === 'cr') ||
+              (qr.network === 'cr' && wr.network === 'sr');
+            if (exactNetwork) {
               best = Math.max(best, 0.94);
+            } else if (compatibleHighway) {
+              best = Math.max(best, 0.88);
             }
           }
         }
@@ -445,10 +510,9 @@ function matchWayScore(
       }
 
       // 3. Collapsed whitespace match (e.g. "Mc Kinley" vs "McKinley")
-      if (
-        q.core.length >= 4 &&
-        q.core.replace(/\s+/g, '') === w.core.replace(/\s+/g, '')
-      ) {
+      const qCompact = q.core.replace(/\s+/g, '');
+      const wCompact = w.core.replace(/\s+/g, '');
+      if (q.core.length >= 4 && qCompact === wCompact) {
         best = Math.max(best, 0.93);
         continue;
       }
@@ -465,12 +529,65 @@ function matchWayScore(
             Math.min(q.coreTokens.length, w.coreTokens.length) * 0.75
         ) {
           best = Math.max(best, 0.86);
+          continue;
         }
+      }
+
+      // 5. Single-character vision/OCR typo tolerance on distinctive street names
+      if (
+        qCompact.length >= 6 &&
+        wCompact.length >= 6 &&
+        Math.abs(qCompact.length - wCompact.length) <= 1 &&
+        isWithinOneEdit(qCompact, wCompact)
+      ) {
+        best = Math.max(best, 0.87);
       }
     }
   }
 
   return best;
+}
+
+function isWithinOneEdit(a: string, b: string): boolean {
+  if (a === b) return true;
+  const lenDiff = Math.abs(a.length - b.length);
+  if (lenDiff > 1) return false;
+
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      i++;
+      j++;
+      continue;
+    }
+    // Also allow a single adjacent transposition (e.g. "springfeild" vs "springfield")
+    if (
+      edits === 0 &&
+      a.length === b.length &&
+      i + 1 < a.length &&
+      a[i] === b[j + 1] &&
+      a[i + 1] === b[j]
+    ) {
+      edits++;
+      i += 2;
+      j += 2;
+      continue;
+    }
+    edits++;
+    if (edits > 1) return false;
+    if (a.length > b.length) {
+      i++;
+    } else if (b.length > a.length) {
+      j++;
+    } else {
+      i++;
+      j++;
+    }
+  }
+
+  return edits + (a.length - i) + (b.length - j) <= 1;
 }
 
 /**
@@ -713,31 +830,62 @@ function findNearJunctionPoint(
   let bestDist = toleranceMeters;
   let bestPoint: LonLatCoordinate | null = null;
 
-  const endpoints1 = [poly1[0], poly1[poly1.length - 1]];
-  for (const ep of endpoints1) {
+  const step1 = Math.max(1, Math.floor(poly1.length / 40));
+  for (let i = 0; i < poly1.length; i += step1) {
+    const pt = poly1[i];
     for (let j = 0; j < poly2.length - 1; j++) {
-      const proj = projectPointOntoSegment(ep, poly2[j], poly2[j + 1]);
-      const d = haversineDistanceMeters(ep, proj);
+      const proj = projectPointOntoSegment(pt, poly2[j], poly2[j + 1]);
+      const d = haversineDistanceMeters(pt, proj);
       if (d < bestDist) {
         bestDist = d;
         bestPoint = {
-          lon: (ep.lon + proj.lon) / 2,
-          lat: (ep.lat + proj.lat) / 2
+          lon: (pt.lon + proj.lon) / 2,
+          lat: (pt.lat + proj.lat) / 2
+        };
+      }
+    }
+  }
+  // Always ensure the final endpoint of poly1 is checked when step1 > 1
+  if (step1 > 1 && poly1.length > 1) {
+    const pt = poly1[poly1.length - 1];
+    for (let j = 0; j < poly2.length - 1; j++) {
+      const proj = projectPointOntoSegment(pt, poly2[j], poly2[j + 1]);
+      const d = haversineDistanceMeters(pt, proj);
+      if (d < bestDist) {
+        bestDist = d;
+        bestPoint = {
+          lon: (pt.lon + proj.lon) / 2,
+          lat: (pt.lat + proj.lat) / 2
         };
       }
     }
   }
 
-  const endpoints2 = [poly2[0], poly2[poly2.length - 1]];
-  for (const ep of endpoints2) {
+  const step2 = Math.max(1, Math.floor(poly2.length / 40));
+  for (let j = 0; j < poly2.length; j += step2) {
+    const pt = poly2[j];
     for (let i = 0; i < poly1.length - 1; i++) {
-      const proj = projectPointOntoSegment(ep, poly1[i], poly1[i + 1]);
-      const d = haversineDistanceMeters(ep, proj);
+      const proj = projectPointOntoSegment(pt, poly1[i], poly1[i + 1]);
+      const d = haversineDistanceMeters(pt, proj);
       if (d < bestDist) {
         bestDist = d;
         bestPoint = {
-          lon: (ep.lon + proj.lon) / 2,
-          lat: (ep.lat + proj.lat) / 2
+          lon: (pt.lon + proj.lon) / 2,
+          lat: (pt.lat + proj.lat) / 2
+        };
+      }
+    }
+  }
+  if (step2 > 1 && poly2.length > 1) {
+    const pt = poly2[poly2.length - 1];
+    for (let i = 0; i < poly1.length - 1; i++) {
+      const proj = projectPointOntoSegment(pt, poly1[i], poly1[i + 1]);
+      const d = haversineDistanceMeters(pt, proj);
+      if (d < bestDist) {
+        bestDist = d;
+        bestPoint = {
+          lon: (pt.lon + proj.lon) / 2,
+          lat: (pt.lat + proj.lat) / 2
         };
       }
     }
@@ -826,14 +974,31 @@ function clusterIntersectionHits(
     .sort((a, b) => b.confidence - a.confidence);
 }
 
+const REGION_PLACEHOLDER_REGEX =
+  /^(?:unknown|n\/?a|none|null|nil|unspecified|not\s+(?:specified|shown|available|visible|applicable|found|listed)|unnamed|none\s+shown|-+)$/i;
+
+/**
+ * Strips placeholder strings (such as "Unknown" or "N/A") emitted by LLMs for
+ * required geographic context fields.
+ */
+export function sanitizeRegionValue(val?: string): string {
+  const trimmed = (val ?? '').trim();
+  if (!trimmed || REGION_PLACEHOLDER_REGEX.test(trimmed)) {
+    return '';
+  }
+  return trimmed;
+}
+
 /**
  * Builds ordered jurisdiction search queries from structured hints and PDF filenames.
  */
 export function buildJurisdictionSearchQueries(
   hint: GeographicRegionHint
 ): string[] {
-  const cleanPart = (val?: string) =>
-    (val ?? '')
+  const cleanPart = (val?: string) => {
+    const sanitized = sanitizeRegionValue(val);
+    if (!sanitized) return '';
+    const cleaned = sanitized
       .replace(
         /\b(official|zoning|district|districts|comprehensive|land\s+use|future|general|plan|map|maps|ordinance|amended|revised|draft|adopted|page|sheet)\b/gi,
         ' '
@@ -842,6 +1007,8 @@ export function buildJurisdictionSearchQueries(
       .replace(/[_\-()/]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
+    return sanitizeRegionValue(cleaned);
+  };
 
   const muniRaw = cleanPart(hint.municipality);
   const muniShort = muniRaw
@@ -851,13 +1018,13 @@ export function buildJurisdictionSearchQueries(
     )
     .trim();
   const county = cleanPart(hint.county);
-  const state = (hint.state ?? '').trim();
-  const country = (hint.country ?? '').trim();
+  const state = sanitizeRegionValue(hint.state);
+  const country = sanitizeRegionValue(hint.country);
 
   const queries: string[] = [];
   const pushUnique = (parts: Array<string | undefined>) => {
     const joined = parts
-      .map((p) => (p ?? '').trim())
+      .map((p) => sanitizeRegionValue(p))
       .filter((p) => p.length > 0)
       .join(', ');
     if (joined.length >= 3 && !queries.includes(joined)) {
@@ -896,18 +1063,35 @@ export function buildJurisdictionSearchQueries(
 }
 
 function normalizeStateToken(state?: string): string[] {
-  if (!state) return [];
-  const lower = state.trim().toLowerCase().replace(/\./g, '');
-  if (!lower) return [];
-  if (US_STATE_ABBR_TO_NAME[lower]) {
-    return [lower, US_STATE_ABBR_TO_NAME[lower]];
+  const sanitized = sanitizeRegionValue(state);
+  if (!sanitized) return [];
+  const cleaned = sanitized
+    .toLowerCase()
+    .replace(/\./g, '')
+    .replace(/^state\s+of\s+/i, '')
+    .trim();
+  if (!cleaned) return [];
+
+  if (US_STATE_ABBR_TO_NAME[cleaned]) {
+    return [cleaned, US_STATE_ABBR_TO_NAME[cleaned]];
   }
   for (const [abbr, full] of Object.entries(US_STATE_ABBR_TO_NAME)) {
-    if (full === lower) {
-      return [lower, abbr];
+    if (full === cleaned) {
+      return [cleaned, abbr];
     }
   }
-  return [lower];
+
+  // Handle parenthetical or compound strings like "Illinois (IL)" or "IL, USA"
+  for (const [abbr, full] of Object.entries(US_STATE_ABBR_TO_NAME)) {
+    if (
+      new RegExp(`\\b${full}\\b`, 'i').test(cleaned) ||
+      new RegExp(`\\b${abbr}\\b`, 'i').test(cleaned)
+    ) {
+      return [full, abbr];
+    }
+  }
+
+  return [cleaned];
 }
 
 function expandJurisdictionBbox(raw: GeoBoundingBox): GeoBoundingBox {
@@ -931,10 +1115,14 @@ function expandJurisdictionBbox(raw: GeoBoundingBox): GeoBoundingBox {
 }
 
 function escapeOverpassRegex(token: string): string {
-  return token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return token.replace(/[.*+?^${}()|[\]\\"]/g, '\\$&');
 }
 
-function buildOverpassStreetRegex(
+/**
+ * Builds a compact POSIX-ERE regex matching queried street names and route numbers
+ * for Overpass QL tag filtering without generic road-type stopwords.
+ */
+export function buildOverpassStreetRegex(
   queries: ReadonlyArray<StreetIntersectionQuery>
 ): string | null {
   const tokens = new Set<string>();
@@ -943,13 +1131,22 @@ function buildOverpassStreetRegex(
       for (const sig of parseStreetSignature(raw)) {
         for (const r of sig.routes) {
           if (r.number.length > 0) {
-            tokens.add(`\\b${escapeOverpassRegex(r.number)}\\b`);
+            const escapedNum = escapeOverpassRegex(r.number);
+            // POSIX ERE numeric boundary (avoids \b string-escape pitfalls in Overpass QL)
+            tokens.add(`(^|[^0-9])${escapedNum}([^0-9]|$)`);
           }
         }
-        // Pick longest distinctive core token (>=3 chars, or numeric ordinal like 1st/2nd)
-        const bestTok = [...sig.coreTokens]
-          .filter((t) => t.length >= 2)
-          .sort((a, b) => b.length - a.length)[0];
+        // Pick longest distinctive non-stopword core token (>=2 chars)
+        const distinctiveTokens = sig.coreTokens.filter(
+          (t) => t.length >= 2 && !GENERIC_OVERPASS_STOPWORDS.has(t)
+        );
+        const candidates =
+          distinctiveTokens.length > 0
+            ? distinctiveTokens
+            : sig.routes.length === 0
+              ? sig.coreTokens.filter((t) => t.length >= 2)
+              : [];
+        const bestTok = [...candidates].sort((a, b) => b.length - a.length)[0];
         if (bestTok) {
           tokens.add(escapeOverpassRegex(bestTok));
           // If ordinal like "1st", also include word form "first"
@@ -985,19 +1182,39 @@ interface MapboxV6Feature {
     full_address?: string;
     name?: string;
     place_formatted?: string;
+    feature_type?: string;
   };
-}
-
-interface MapboxV5Feature {
+  // Legacy v5 fields tolerated for test compatibility
   center?: [number, number];
   place_name?: string;
   relevance?: number;
-  place_type?: string[];
+}
+
+function formatShortJurisdictionContext(
+  jurisdiction: ResolvedJurisdiction
+): string {
+  if (
+    jurisdiction.source === 'viewport' ||
+    jurisdiction.source === 'model_estimate'
+  ) {
+    return '';
+  }
+  const parts = jurisdiction.displayName
+    .split(',')
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  if (parts.length <= 3) {
+    return parts.join(', ');
+  }
+  // Keep municipality + last two components (typically state + country)
+  return [parts[0], parts[parts.length - 2], parts[parts.length - 1]].join(
+    ', '
+  );
 }
 
 /**
  * Browser-compatible geocoder combining OpenStreetMap Nominatim + Overpass road
- * topology with optional Mapbox Geocoding fallback. Requires no custom backend.
+ * topology with Mapbox Geocoding v6 support. Requires no custom backend.
  */
 export class DefaultGeorefGeocoder implements GeorefGeocoder {
   private readonly jurisdictionCache = new Map<string, ResolvedJurisdiction>();
@@ -1009,7 +1226,7 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
   ): Promise<ResolvedJurisdiction | null> {
     const queries = buildJurisdictionSearchQueries(hint);
     const stateMatchers = normalizeStateToken(hint.state);
-    const countyLower = (hint.county ?? '')
+    const countyLower = sanitizeRegionValue(hint.county)
       .toLowerCase()
       .replace(/\bcounty\b/g, '')
       .trim();
@@ -1028,17 +1245,8 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
       const cached = this.jurisdictionCache.get(query);
       if (cached) return cached;
 
-      const nominatimResult = await this.searchNominatimJurisdiction(
-        query,
-        stateMatchers,
-        countyLower,
-        localViewportCenter
-      );
-      if (nominatimResult) {
-        this.jurisdictionCache.set(query, nominatimResult);
-        return nominatimResult;
-      }
-
+      // Prefer Mapbox Geocoding v6 first when a token is configured (fast & CORS/UA-safe in browsers),
+      // falling back to Nominatim when no token is configured or Mapbox returns no match.
       if (this.mapboxToken) {
         const mapboxResult = await this.searchMapboxJurisdiction(
           query,
@@ -1050,6 +1258,17 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
           this.jurisdictionCache.set(query, mapboxResult);
           return mapboxResult;
         }
+      }
+
+      const nominatimResult = await this.searchNominatimJurisdiction(
+        query,
+        stateMatchers,
+        countyLower,
+        localViewportCenter
+      );
+      if (nominatimResult) {
+        this.jurisdictionCache.set(query, nominatimResult);
+        return nominatimResult;
       }
     }
 
@@ -1084,7 +1303,7 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
     // 2. Fallback for any unresolved intersection when Mapbox token is configured
     if (this.mapboxToken) {
       const missing = queries.filter((q) => !resolved.has(q.id));
-      const fallbackPromises = missing.slice(0, 6).map(async (q) => {
+      const fallbackPromises = missing.slice(0, 8).map(async (q) => {
         const geocoded = await this.geocodeIntersectionMapbox(q, jurisdiction);
         if (geocoded.length > 0) {
           resolved.set(q.id, geocoded);
@@ -1270,8 +1489,15 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
     const regex = buildOverpassStreetRegex(queries);
     if (!regex) return [];
 
+    const wantsRail = queries.some(
+      (q) =>
+        RAILWAY_HINT_REGEX.test(q.street1) || RAILWAY_HINT_REGEX.test(q.street2)
+    );
     const bboxStr = `${bbox.south.toFixed(5)},${bbox.west.toFixed(5)},${bbox.north.toFixed(5)},${bbox.east.toFixed(5)}`;
-    const overpassQl = `[out:json][timeout:8];(way["highway"][~"^(name|ref|alt_name|official_name)$"~"${regex}",i](${bboxStr}););out body geom;`;
+    const railClause = wantsRail
+      ? `way["railway"~"^(rail|light_rail|subway|tram)$"][~"^(name|ref)$"~"${regex}",i](${bboxStr});`
+      : '';
+    const overpassQl = `[out:json][timeout:14];(way["highway"][~"^(name|ref|alt_name|official_name)$"~"${regex}",i](${bboxStr});${railClause});out body geom;`;
 
     for (const endpoint of OVERPASS_ENDPOINTS) {
       const controller = new AbortController();
@@ -1308,45 +1534,74 @@ export class DefaultGeorefGeocoder implements GeorefGeocoder {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), GEOCODER_TIMEOUT_MS);
     try {
-      const searchStr = `${query.street1} and ${query.street2}, ${jurisdiction.displayName}`;
+      const regionSuffix = formatShortJurisdictionContext(jurisdiction);
+      const searchStr = regionSuffix
+        ? `${query.street1} and ${query.street2}, ${regionSuffix}`
+        : `${query.street1} and ${query.street2}`;
       const { west, south, east, north } = jurisdiction.bbox;
-      const url = `https://api.mapbox.com/geocoding/v5/mapbox.places/${encodeURIComponent(searchStr)}.json?bbox=${west},${south},${east},${north}&types=address,street&limit=3&access_token=${encodeURIComponent(this.mapboxToken)}`;
+      const proximity = `${jurisdiction.center.lon.toFixed(5)},${jurisdiction.center.lat.toFixed(5)}`;
+      const url = `https://api.mapbox.com/search/geocode/v6/forward?q=${encodeURIComponent(searchStr)}&bbox=${west},${south},${east},${north}&proximity=${proximity}&types=address,street&limit=3&access_token=${encodeURIComponent(this.mapboxToken)}`;
       const res = await fetch(url, { signal: controller.signal });
       if (!res.ok) return [];
 
-      const data = (await res.json()) as { features?: MapboxV5Feature[] };
+      const data = (await res.json()) as { features?: MapboxV6Feature[] };
       const q1 = parseStreetSignature(query.street1);
       const q2 = parseStreetSignature(query.street2);
       const candidates: GroundedIntersectionCandidate[] = [];
 
       for (const feat of data.features ?? []) {
-        if (!feat.center || feat.center.length < 2) continue;
-        const [lon, lat] = feat.center;
+        const coords = feat.geometry?.coordinates ?? feat.center;
+        if (!coords || coords.length < 2) continue;
+        const [lon, lat] = coords;
         if (lon < west || lon > east || lat < south || lat > north) continue;
 
-        const placeName = (feat.place_name ?? '').toLowerCase();
-        // Require the returned feature label to reference both streets or have high intersection relevance
+        const label =
+          feat.properties?.full_address ||
+          [feat.properties?.name, feat.properties?.place_formatted]
+            .filter(Boolean)
+            .join(', ') ||
+          feat.place_name ||
+          '';
+        const placeName = label.toLowerCase();
+
         const mentionsFirst = q1.some(
           (s) =>
             (s.core && placeName.includes(s.core)) ||
-            s.routes.some((r) => placeName.includes(r.number))
+            s.routes.some((r) =>
+              new RegExp(
+                `(^|[^0-9])${escapeOverpassRegex(r.number)}([^0-9]|$)`
+              ).test(placeName)
+            )
         );
         const mentionsSecond = q2.some(
           (s) =>
             (s.core && placeName.includes(s.core)) ||
-            s.routes.some((r) => placeName.includes(r.number))
+            s.routes.some((r) =>
+              new RegExp(
+                `(^|[^0-9])${escapeOverpassRegex(r.number)}([^0-9]|$)`
+              ).test(placeName)
+            )
+        );
+
+        const isIntersectionLabel = /\s(?:&|and|at|\/)\s/i.test(
+          feat.properties?.name ?? label
         );
 
         if (!mentionsFirst && !mentionsSecond) continue;
-        const relevance = feat.relevance ?? 0.6;
-        if (!mentionsSecond && relevance < 0.85) continue;
+        if (
+          !(mentionsFirst && mentionsSecond) &&
+          !isIntersectionLabel &&
+          (feat.relevance ?? 0) < 0.85
+        ) {
+          continue;
+        }
 
         candidates.push({
           lon,
           lat,
           source: 'mapbox_geocoder',
-          confidence: mentionsFirst && mentionsSecond ? 0.78 : 0.62,
-          matchedNames: feat.place_name ?? `${query.street1} & ${query.street2}`
+          confidence: mentionsFirst && mentionsSecond ? 0.82 : 0.64,
+          matchedNames: label || `${query.street1} & ${query.street2}`
         });
       }
 

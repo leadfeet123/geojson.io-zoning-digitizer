@@ -244,6 +244,11 @@ export function ControlPointsPanel({
       suggestions.every((s) => s.provenance === 'heuristic'),
     [suggestions]
   );
+  const fallbackDiagnostic = useMemo(
+    () =>
+      suggestions.find((s) => s.diagnosticMessage)?.diagnosticMessage ?? null,
+    [suggestions]
+  );
 
   const confirmedCount = controlPoints.filter(
     (point) => point.confirmed
@@ -423,8 +428,12 @@ export function ControlPointsPanel({
       const canvas = document.querySelector<HTMLCanvasElement>(
         `canvas[data-pdf-page="${activePdfPage}"]`
       );
+      if (!activePdf && !canvas) {
+        setSuggestionError('Open a PDF before requesting AI suggestions');
+        return;
+      }
       if (canvas) {
-        base64Image = canvas.toDataURL('image/png');
+        base64Image = canvas.toDataURL('image/jpeg', 0.88);
         imageWidth = canvas.width;
         imageHeight = canvas.height;
         const parsedPageW = Number(canvas.dataset.pdfPageWidth);
@@ -695,8 +704,9 @@ export function ControlPointsPanel({
             </p>
             {usedHeuristicFallback && (
               <p className="mt-1 text-xs font-medium text-amber-700 dark:text-amber-300">
-                AI landmark grounding could not verify street intersections for
-                this page; showing viewport-based placeholders instead.
+                {fallbackDiagnostic
+                  ? `${fallbackDiagnostic}; showing viewport-based placeholders instead.`
+                  : 'AI landmark grounding could not verify street intersections for this page; showing viewport-based placeholders instead.'}
               </p>
             )}
             {suggestionError && (
