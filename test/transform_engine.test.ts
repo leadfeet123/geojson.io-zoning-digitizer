@@ -393,4 +393,58 @@ describe('transform_engine', () => {
     expect(bounds[2]).toBeGreaterThan(Math.max(topLeft.lon, bottomRight.lon));
     expect(bounds[3]).toBeGreaterThan(Math.max(topLeft.lat, bottomRight.lat));
   });
+
+  it('selectConsistentControlPoints scales inlier tolerance for county-wide zoning maps beyond 450m while rejecting distant outliers', () => {
+    // 35 km county map across a 792pt sheet (~45 m/pt)
+    const countyTransform: AffineTransform = {
+      type: 'affine',
+      lon: { a: 0.000528, b: 0, c: -88.45 },
+      lat: { d: 0, e: -0.000404, f: 40.28 }
+    };
+
+    const truePts = [
+      { x: 100, y: 100 },
+      { x: 680, y: 110 },
+      { x: 110, y: 500 },
+      { x: 670, y: 510 }
+    ];
+
+    // Pre-crop vision offsets of ~14 pt (~630m — previously rejected by the 450m hard cap!)
+    const offsets = [
+      { dx: 12, dy: -8 },
+      { dx: -10, dy: 9 },
+      { dx: 9, dy: 11 },
+      { dx: -11, dy: -7 }
+    ];
+
+    const groups: CandidateControlPointOption<string>[][] = [
+      ...truePts.map((pt, idx) => [
+        {
+          pdf: { x: pt.x + offsets[idx].dx, y: pt.y + offsets[idx].dy },
+          map: transformPoint(countyTransform, pt),
+          priorConfidence: 0.9,
+          metadata: `county-${idx}`
+        }
+      ]),
+      [
+        {
+          pdf: { x: 400, y: 300 },
+          map: { lon: -88.1, lat: 40.35 }, // ~18 km outlier
+          priorConfidence: 0.95,
+          metadata: 'outlier'
+        }
+      ]
+    ];
+
+    const selection = selectConsistentControlPoints(groups, {
+      maxPoints: 4,
+      pdfSpanHint: 792
+    });
+
+    expect(selection).not.toBeNull();
+    expect(selection!.selected).toHaveLength(4);
+    expect(
+      selection!.selected.every((s) => s.metadata?.startsWith('county-'))
+    ).toBe(true);
+  });
 });

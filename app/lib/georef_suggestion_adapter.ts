@@ -7,8 +7,10 @@ import { logAiError } from 'app/lib/ai_logger';
 import { aiEnv } from 'app/lib/env_ai';
 import {
   defaultGeorefGeocoder,
+  sanitizeRegionValue,
   type GeorefGeocoder,
-  type GroundedIntersectionCandidate
+  type GroundedIntersectionCandidate,
+  type ResolvedJurisdiction
 } from 'app/lib/georef_geocoder';
 import { isPointInAnyPdfRect, type PdfRect } from 'app/lib/pdf_exclusion';
 import {
@@ -20,15 +22,22 @@ import {
   type PdfLandmarkCrop
 } from 'app/lib/pdf_georef_extractor';
 import {
+  haversineDistanceMeters,
   selectConsistentControlPoints,
   solveAffineTransform,
   type CandidateControlPointOption
 } from 'app/lib/transform_engine';
 import { nanoid } from 'nanoid';
 
-const GEMINI_TIMEOUT_MS = 30_000;
-const CROP_REFINE_TIMEOUT_MS = 18_000;
-const FALLBACK_GEMINI_MODELS = ['gemini-2.5-flash'];
+const GEMINI_TIMEOUT_MS = 45_000;
+const CROP_REFINE_TIMEOUT_MS = 25_000;
+const FALLBACK_GEMINI_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash'
+];
 const DEFAULT_PDF_WIDTH_PT = 612;
 const DEFAULT_PDF_HEIGHT_PT = 792;
 
@@ -62,6 +71,8 @@ export interface GeorefSuggestion {
   rationale: string;
   provenance?: GeorefSuggestionProvenance;
   identifiedRegion?: string;
+  /** Optional sanitized diagnostic note when falling back from AI grounding. */
+  diagnosticMessage?: string;
 }
 
 /** Input payload for requesting georeference control-point suggestions. */
@@ -256,7 +267,18 @@ export function parseStructuredGeminiLandmarks(
   try {
     const cleaned = stripMarkdownCodeFence(jsonStr);
     const parsed = JSON.parse(cleaned) as GeminiStructuredGeorefPayload;
-    const context = parsed.geographic_context ?? {};
+    const rawCtx = parsed.geographic_context ?? {};
+    const context: NonNullable<
+      GeminiStructuredGeorefPayload['geographic_context']
+    > = {
+      municipality: sanitizeRegionValue(rawCtx.municipality) || undefined,
+      county: sanitizeRegionValue(rawCtx.county) || undefined,
+      state: sanitizeRegionValue(rawCtx.state) || undefined,
+      country: sanitizeRegionValue(rawCtx.country) || undefined,
+      identified_region:
+        sanitizeRegionValue(rawCtx.identified_region) || undefined,
+      north_up: rawCtx.north_up
+    };
     const rawItems: GeminiLandmarkItem[] = Array.isArray(parsed.landmarks)
       ? parsed.landmarks
       : Array.isArray(parsed.suggestions)
@@ -455,12 +477,14 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
         }
       }
 
-      const rawResponseText = await this.generateJsonWithModelFallback(
-        genAI,
-        contentParts,
-        GEMINI_SCHEMA,
-        GEMINI_TIMEOUT_MS
-      );
+      const { text: rawResponseText, modelUsed } =
+        await this.generateJsonWithModelFallback(
+          genAI,
+          contentParts,
+          GEMINI_SCHEMA,
+          GEMINI_TIMEOUT_MS,
+          { thinkingLevel: 'MEDIUM' }
+        );
 
       const { context: geoContext, landmarks: rawLandmarks } =
         parseStructuredGeminiLandmarks(rawResponseText, request.page);
@@ -476,16 +500,21 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
           : rawLandmarks;
 
       if (landmarks.length === 0) {
-        return this.fallback.suggestPoints({
-          ...request,
-          extractedContext: context,
-          pdfPageWidth: pdfWidth,
-          pdfPageHeight: pdfHeight
-        });
+        return this.runFallbackWithDiagnostic(
+          {
+            ...request,
+            extractedContext: context,
+            pdfPageWidth: pdfWidth,
+            pdfPageHeight: pdfHeight
+          },
+          `Gemini (${modelUsed}) did not identify street intersections on this page`
+        );
       }
 
+      const modelCluster = computeModelCoordinateCluster(landmarks);
+
       // 2. Ground municipality/county/state and street intersections on real road geometry
-      const jurisdiction = await this.geocoder.resolveJurisdiction({
+      let jurisdiction = await this.geocoder.resolveJurisdiction({
         municipality: geoContext.municipality,
         county: geoContext.county,
         state: geoContext.state,
@@ -498,6 +527,28 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
         }
       });
 
+      const contextRegionLabel =
+        [geoContext.municipality, geoContext.county, geoContext.state]
+          .filter(Boolean)
+          .join(', ') || geoContext.identified_region;
+
+      // If jurisdiction lookup failed or only echoed an unrelated map viewport while Gemini's
+      // landmark coordinates cluster elsewhere, search road intersections around Gemini's cluster.
+      if (
+        modelCluster &&
+        (!jurisdiction ||
+          (jurisdiction.source === 'viewport' &&
+            haversineDistanceMeters(jurisdiction.center, modelCluster.center) >
+              50_000))
+      ) {
+        jurisdiction = {
+          displayName: contextRegionLabel || 'Estimated map area',
+          center: modelCluster.center,
+          bbox: modelCluster.bbox,
+          source: 'model_estimate'
+        };
+      }
+
       const intersectionQueries = landmarks
         .map((lm, idx) => ({
           id: `lm-${idx}`,
@@ -506,7 +557,7 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
         }))
         .filter((q) => q.street1.length > 0 && q.street2.length > 0);
 
-      const groundedMap =
+      let groundedMap =
         jurisdiction && intersectionQueries.length > 0
           ? await this.geocoder.resolveIntersections(
               intersectionQueries,
@@ -514,12 +565,42 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
             )
           : new Map<string, GroundedIntersectionCandidate[]>();
 
+      let groundedGroupCount = countGroundedGroups(groundedMap);
+
+      // If a named jurisdiction lookup resolved to a homonymous city in the wrong area
+      // (yielding <3 road matches while Gemini's coordinates cluster outside that bbox),
+      // retry road grounding around Gemini's coordinate cluster.
+      if (
+        groundedGroupCount < 3 &&
+        modelCluster &&
+        jurisdiction &&
+        jurisdiction.source !== 'model_estimate' &&
+        !pointInBbox(modelCluster.center, jurisdiction.bbox) &&
+        intersectionQueries.length > 0
+      ) {
+        const clusterJurisdiction: ResolvedJurisdiction = {
+          displayName: contextRegionLabel || jurisdiction.displayName,
+          center: modelCluster.center,
+          bbox: modelCluster.bbox,
+          source: 'model_estimate'
+        };
+        const retryGrounded = await this.geocoder.resolveIntersections(
+          intersectionQueries,
+          clusterJurisdiction
+        );
+        if (countGroundedGroups(retryGrounded) > groundedGroupCount) {
+          groundedMap = retryGrounded;
+          groundedGroupCount = countGroundedGroups(retryGrounded);
+          jurisdiction = clusterJurisdiction;
+        }
+      }
+
       const regionLabel =
-        jurisdiction && jurisdiction.source !== 'viewport'
+        jurisdiction &&
+        jurisdiction.source !== 'viewport' &&
+        jurisdiction.source !== 'model_estimate'
           ? jurisdiction.displayName
-          : [geoContext.municipality, geoContext.county, geoContext.state]
-              .filter(Boolean)
-              .join(', ') || geoContext.identified_region;
+          : contextRegionLabel;
 
       interface LandmarkSelectionMeta {
         landmarkIndex: number;
@@ -529,85 +610,121 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
         sourceConfidence: number;
       }
 
-      const groundedGroupCount = Array.from(groundedMap.values()).filter(
-        (arr) => arr.length > 0
-      ).length;
+      const buildCandidateGroups = (
+        transposeXY: boolean,
+        includeUngrounded: boolean,
+        strictBboxFilter: boolean
+      ): CandidateControlPointOption<LandmarkSelectionMeta>[][] => {
+        const groups: CandidateControlPointOption<LandmarkSelectionMeta>[][] =
+          [];
 
-      const candidateGroups: CandidateControlPointOption<LandmarkSelectionMeta>[][] =
-        [];
+        landmarks.forEach((lm, idx) => {
+          const pdfPt = transposeXY
+            ? { x: lm.normY * pdfWidth, y: lm.normX * pdfHeight }
+            : { x: lm.normX * pdfWidth, y: lm.normY * pdfHeight };
+          if (isPointInAnyPdfRect(pdfPt, excludedRegions)) return;
+          const groundedHits = groundedMap.get(`lm-${idx}`) ?? [];
 
-      landmarks.forEach((lm, idx) => {
-        const pdfPt = {
-          x: lm.normX * pdfWidth,
-          y: lm.normY * pdfHeight
-        };
-        const groundedHits = groundedMap.get(`lm-${idx}`) ?? [];
-
-        if (groundedHits.length > 0) {
-          candidateGroups.push(
-            groundedHits.map((hit) => ({
-              pdf: pdfPt,
-              map: { lon: hit.lon, lat: hit.lat },
-              priorConfidence: hit.confidence,
-              metadata: {
-                landmarkIndex: idx,
-                landmark: lm,
-                grounded: true,
-                matchedNames: hit.matchedNames,
-                sourceConfidence: hit.confidence
-              }
-            }))
-          );
-          return;
-        }
-
-        // Only include ungrounded model coordinate estimates if fewer than 3 landmarks grounded on road network
-        if (
-          groundedGroupCount < 3 &&
-          lm.approxLon !== undefined &&
-          lm.approxLat !== undefined
-        ) {
-          const withinJurisdiction =
-            !jurisdiction ||
-            jurisdiction.source === 'viewport' ||
-            (lm.approxLon >= jurisdiction.bbox.west - 0.15 &&
-              lm.approxLon <= jurisdiction.bbox.east + 0.15 &&
-              lm.approxLat >= jurisdiction.bbox.south - 0.15 &&
-              lm.approxLat <= jurisdiction.bbox.north + 0.15);
-
-          if (withinJurisdiction) {
-            candidateGroups.push([
-              {
+          if (groundedHits.length > 0) {
+            groups.push(
+              groundedHits.map((hit) => ({
                 pdf: pdfPt,
-                map: { lon: lm.approxLon, lat: lm.approxLat },
-                priorConfidence: Math.min(0.48, lm.confidence * 0.55),
+                map: { lon: hit.lon, lat: hit.lat },
+                priorConfidence: hit.confidence,
                 metadata: {
                   landmarkIndex: idx,
                   landmark: lm,
-                  grounded: false,
-                  matchedNames: lm.rationale,
-                  sourceConfidence: Math.min(0.48, lm.confidence * 0.55)
+                  grounded: true,
+                  matchedNames: hit.matchedNames,
+                  sourceConfidence: hit.confidence
                 }
-              }
-            ]);
+              }))
+            );
+            return;
           }
-        }
-      });
 
-      const consistent =
-        selectConsistentControlPoints(candidateGroups, {
+          if (
+            includeUngrounded &&
+            lm.approxLon !== undefined &&
+            lm.approxLat !== undefined
+          ) {
+            const withinJurisdiction =
+              !strictBboxFilter ||
+              !jurisdiction ||
+              jurisdiction.source === 'viewport' ||
+              jurisdiction.source === 'model_estimate' ||
+              (lm.approxLon >= jurisdiction.bbox.west - 0.2 &&
+                lm.approxLon <= jurisdiction.bbox.east + 0.2 &&
+                lm.approxLat >= jurisdiction.bbox.south - 0.2 &&
+                lm.approxLat <= jurisdiction.bbox.north + 0.2);
+
+            if (withinJurisdiction) {
+              groups.push([
+                {
+                  pdf: pdfPt,
+                  map: { lon: lm.approxLon, lat: lm.approxLat },
+                  priorConfidence: Math.min(0.48, lm.confidence * 0.55),
+                  metadata: {
+                    landmarkIndex: idx,
+                    landmark: lm,
+                    grounded: false,
+                    matchedNames: lm.rationale,
+                    sourceConfidence: Math.min(0.48, lm.confidence * 0.55)
+                  }
+                }
+              ]);
+            }
+          }
+        });
+
+        return groups;
+      };
+
+      const pdfSpanHint = Math.max(pdfWidth, pdfHeight);
+      const primaryGroups = buildCandidateGroups(
+        false,
+        groundedGroupCount < 3,
+        true
+      );
+
+      let consistent =
+        selectConsistentControlPoints(primaryGroups, {
           maxPoints: 4,
           expectedRotationDegrees:
             geoContext.north_up === false ? undefined : 0,
           maxRotationDeviationDegrees:
             geoContext.north_up === false ? undefined : 30,
-          pdfSpanHint: Math.max(pdfWidth, pdfHeight)
+          pdfSpanHint
         }) ??
         // Retry without strict North-up angle gate in case the map is rotated without a detected North arrow
-        selectConsistentControlPoints(candidateGroups, {
+        selectConsistentControlPoints(primaryGroups, {
           maxPoints: 4,
-          pdfSpanHint: Math.max(pdfWidth, pdfHeight)
+          pdfSpanHint
         });
+
+      // Auto-recover if a model returned [x, y] instead of native [y, x]: swapping axes flips
+      // orientation (det < 0 -> det > 0) so a North-up grounded consensus cleanly validates it.
+      if (!consistent && groundedGroupCount >= 3) {
+        const transposedGroups = buildCandidateGroups(true, false, true);
+        consistent = selectConsistentControlPoints(transposedGroups, {
+          maxPoints: 4,
+          expectedRotationDegrees: 0,
+          maxRotationDeviationDegrees: 25,
+          pdfSpanHint
+        });
+      }
+
+      // If sparse road matches or noisy approximate coordinates prevented strict consensus,
+      // try a relaxed geometric sanity check before giving up on affine filtering.
+      if (!consistent) {
+        const relaxedGroups = buildCandidateGroups(false, true, false);
+        consistent = selectConsistentControlPoints(relaxedGroups, {
+          maxPoints: 4,
+          pdfSpanHint,
+          inlierToleranceFraction: 0.1,
+          maxAnisotropy: 2.2
+        });
+      }
 
       if (consistent && consistent.selected.length >= 3) {
         let finalPoints = consistent.selected.map((sel) => ({
@@ -618,12 +735,13 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
         }));
 
         // 3. Zoomed high-DPI crop refinement on the PDF to snap onto exact road centerlines
-        if (request.pdfFile) {
+        if (request.pdfFile && finalPoints.some((pt) => pt.meta.grounded)) {
           finalPoints = await this.refinePdfPointsWithCrops(
             genAI,
             request.pdfFile,
             request.page,
             finalPoints,
+            modelUsed,
             excludedRegions
           );
         }
@@ -662,87 +780,137 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
         });
       }
 
-      // If <3 consistent points were available, return any grounded intersections honestly with cautious confidence
-      const fallbackGrounded: GeorefSuggestion[] = [];
-      landmarks.forEach((lm, idx) => {
-        const hit = groundedMap.get(`lm-${idx}`)?.[0];
-        if (hit && fallbackGrounded.length < 4) {
-          fallbackGrounded.push({
-            id: nanoid(10),
-            pdf: {
-              x: roundCoord(lm.normX * pdfWidth),
-              y: roundCoord(lm.normY * pdfHeight),
-              page: lm.page
-            },
-            map: { lon: hit.lon, lat: hit.lat },
-            confidence: 0.52,
-            rationale: `Matched intersection (insufficient 3-point consensus): ${hit.matchedNames}`,
-            provenance: 'gemini_grounded',
-            identifiedRegion: regionLabel
-          });
-        }
-      });
-
-      if (fallbackGrounded.length > 0) {
-        return fallbackGrounded;
+      // Preserve Gemini's actual located intersections rather than collapsing to 4 dummy
+      // viewport corners when road-network grounding was incomplete or unavailable.
+      const degradedSuggestions = buildDegradedGeminiSuggestions(
+        landmarks,
+        groundedMap,
+        pdfWidth,
+        pdfHeight,
+        regionLabel,
+        jurisdiction,
+        modelCluster
+      );
+      if (degradedSuggestions.length > 0) {
+        return degradedSuggestions;
       }
 
-      return this.fallback.suggestPoints({
-        ...request,
-        extractedContext: context,
-        pdfPageWidth: pdfWidth,
-        pdfPageHeight: pdfHeight
-      });
+      return this.runFallbackWithDiagnostic(
+        {
+          ...request,
+          extractedContext: context,
+          pdfPageWidth: pdfWidth,
+          pdfPageHeight: pdfHeight
+        },
+        'AI returned landmarks without usable map coordinates'
+      );
     } catch (error) {
       logAiError('georef', error);
-      return this.fallback.suggestPoints({
-        ...request,
-        extractedContext: context,
-        pdfPageWidth: pdfWidth,
-        pdfPageHeight: pdfHeight
-      });
+      return this.runFallbackWithDiagnostic(
+        {
+          ...request,
+          extractedContext: context,
+          pdfPageWidth: pdfWidth,
+          pdfPageHeight: pdfHeight
+        },
+        summarizeAiFailureReason(error)
+      );
     }
+  }
+
+  private async runFallbackWithDiagnostic(
+    request: GeorefSuggestionRequest,
+    diagnosticMessage: string
+  ): Promise<GeorefSuggestion[]> {
+    const suggestions = await this.fallback.suggestPoints(request);
+    return suggestions.map((s) =>
+      s.provenance === 'heuristic' ? { ...s, diagnosticMessage } : s
+    );
   }
 
   private async generateJsonWithModelFallback(
     genAI: GoogleGenerativeAI,
     parts: Array<string | Part>,
     responseSchema: Record<string, unknown>,
-    timeoutMs: number
-  ): Promise<string> {
-    const modelsToTry = [
-      aiEnv.GEMINI_MODEL,
-      ...FALLBACK_GEMINI_MODELS.filter((m) => m !== aiEnv.GEMINI_MODEL)
-    ];
+    timeoutMs: number,
+    options: {
+      preferredModel?: string;
+      thinkingLevel?: 'LOW' | 'MEDIUM';
+    } = {}
+  ): Promise<{ text: string; modelUsed: string }> {
+    const primaryModel = aiEnv.GEMINI_MODEL.trim();
+    const orderedCandidates = [
+      options.preferredModel?.trim(),
+      primaryModel,
+      ...FALLBACK_GEMINI_MODELS
+    ].filter((m): m is string => Boolean(m));
+    const modelsToTry = Array.from(new Set(orderedCandidates));
+    const thinkingLevel = options.thinkingLevel ?? 'MEDIUM';
 
+    const startedAt = Date.now();
+    const maxTotalMs = Math.max(timeoutMs * 1.6, 65_000);
     let lastError: unknown;
-    for (const modelName of modelsToTry) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      try {
-        const model = genAI.getGenerativeModel({
-          model: modelName,
-          generationConfig: {
-            temperature: 0.1,
-            responseMimeType: 'application/json',
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            responseSchema: responseSchema as any
-          }
-        });
+    for (let modelIdx = 0; modelIdx < modelsToTry.length; modelIdx++) {
+      const modelName = modelsToTry[modelIdx];
+      const attemptVariants = /^gemini-[34]/i.test(modelName)
+        ? [true, false]
+        : [false];
 
-        const result = await model.generateContent(parts, {
-          signal: controller.signal
-        });
-        return result.response.text();
-      } catch (err) {
-        lastError = err;
-        const msg = err instanceof Error ? err.message : String(err);
-        const isModelError = /404|not\s+found|not\s+supported/i.test(msg);
-        if (!isModelError) {
-          throw err;
+      for (const includeThinkingConfig of attemptVariants) {
+        const remainingMs = maxTotalMs - (Date.now() - startedAt);
+        if (modelIdx > 0 && remainingMs < 5_000) {
+          break;
         }
-      } finally {
-        clearTimeout(timer);
+        const attemptTimeoutMs = Math.min(
+          modelIdx === 0 ? timeoutMs : Math.min(timeoutMs, 25_000),
+          Math.max(5_000, remainingMs)
+        );
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), attemptTimeoutMs);
+        try {
+          const generationConfig = buildGeminiGenerationConfig(
+            modelName,
+            responseSchema,
+            thinkingLevel,
+            includeThinkingConfig
+          );
+          const model = genAI.getGenerativeModel({
+            model: modelName,
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            generationConfig: generationConfig as any
+          });
+
+          const result = await model.generateContent(parts, {
+            signal: controller.signal
+          });
+          const text = extractResponseText(result.response);
+          if (!text.trim()) {
+            throw new Error(`Empty response from Gemini model ${modelName}`);
+          }
+          return { text, modelUsed: modelName };
+        } catch (err) {
+          lastError = err;
+          const msg = err instanceof Error ? err.message : String(err);
+
+          // Invalid API key will fail identically across every model — fail fast.
+          if (isInvalidApiKeyError(msg)) {
+            throw err;
+          }
+
+          // If thinkingConfig itself triggered a 400 validation error, retry this same model without it.
+          if (
+            includeThinkingConfig &&
+            /400|invalid|unknown\s+name|thinking/i.test(msg)
+          ) {
+            continue;
+          }
+
+          logAiError(`georef:${modelName}`, err);
+          // Otherwise move on to the next fallback model (handles 403/429 paid-tier-only, 404, 503, timeouts).
+          break;
+        } finally {
+          clearTimeout(timer);
+        }
       }
     }
 
@@ -765,6 +933,7 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
       residualMeters: number;
       meta: TMeta;
     }>,
+    preferredModel?: string,
     excludedRegions: ReadonlyArray<PdfRect> = []
   ): Promise<typeof points> {
     try {
@@ -803,11 +972,12 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
         parts.push(inline);
       }
 
-      const text = await this.generateJsonWithModelFallback(
+      const { text } = await this.generateJsonWithModelFallback(
         genAI,
         parts,
         CROP_REFINE_SCHEMA,
-        CROP_REFINE_TIMEOUT_MS
+        CROP_REFINE_TIMEOUT_MS,
+        { preferredModel, thinkingLevel: 'LOW' }
       );
 
       const parsed = JSON.parse(stripMarkdownCodeFence(text)) as {
@@ -1192,15 +1362,321 @@ function buildLandmarkExtractionPrompt(
     streetHints +
     viewportNote +
     `STEP 1 — EXACT JURISDICTION:\n` +
-    `Read the title block, municipal seal, notes, highway shields, and street names to determine the exact municipality (city/village/town/township), county, state/province, and country, plus whether the map is oriented North-up ('north_up': true/false).\n\n` +
+    `Read the title block, municipal seal, notes, highway shields, and street names to determine the exact municipality (city/village/town/township), county, state/province, and country, plus whether the map is oriented North-up ('north_up': true/false). Leave any field not visible on the map as an empty string "" — NEVER write "Unknown" or "N/A".\n\n` +
     `STEP 2 — 6 TO 8 WIDELY SPACED ROAD INTERSECTIONS:\n` +
-    `Identify 6 to 8 distinct, well-distributed 2-street intersections across all quadrants of the map area (avoid clustering in one corner, and stay inside the actual map neatline—never pick points in the legend or title block).\n` +
+    `Identify 6 to 8 distinct, well-distributed 2-street intersections across all quadrants of the map area (avoid clustering in one corner, and stay inside the actual map neatline—never pick points in the legend or title block). Prefer major arterial roads and numbered highways that appear on OpenStreetMap.\n` +
     `CRITICAL PRECISION RULES:\n` +
     `1. Every landmark MUST be the exact point where TWO named streets, highways, or railroads physically cross ('street_1' and 'street_2'). Include full street names and route numbers if shown (e.g., street_1: "West Springfield Avenue", street_2: "South Neil Street (US-45)").\n` +
     `2. 'point_2d' MUST be [y, x] in integer coordinates from 0 to 1000 (0,0 = top-left corner of the entire image; 1000,1000 = bottom-right corner of the entire image).\n` +
     `3. Place 'point_2d' at the EXACT geometric intersection where the two road centerlines cross—NEVER on the offset street name text label!\n` +
     `4. Provide your best real-world WGS-84 estimate in 'approximate_lon' and 'approximate_lat' (never [0, 0]). Downstream GIS software will verify and snap each (street_1, street_2) intersection against the OpenStreetMap road network.\n`
   );
+}
+
+function buildGeminiGenerationConfig(
+  modelName: string,
+  responseSchema: Record<string, unknown>,
+  thinkingLevel: 'LOW' | 'MEDIUM',
+  includeThinkingConfig: boolean
+): Record<string, unknown> {
+  const config: Record<string, unknown> = {
+    responseMimeType: 'application/json',
+    responseSchema
+  };
+  const isGemini4 = /^gemini-4/i.test(modelName);
+  const isGemini3 = /^gemini-3/i.test(modelName);
+
+  // Gemini 4 models deprecate temperature/topP/topK and default to HIGH thinking;
+  // setting thinkingConfig explicitly keeps responses fast and deterministic.
+  if (!isGemini4) {
+    config.temperature = 0.1;
+  }
+  if (includeThinkingConfig && (isGemini4 || isGemini3)) {
+    config.thinkingConfig = {
+      thinkingLevel: isGemini3 ? 'LOW' : thinkingLevel
+    };
+  }
+  return config;
+}
+
+/**
+ * Extracts non-thought answer text from a Gemini generateContent response,
+ * preventing thinking-model summary parts from corrupting JSON parsing.
+ */
+export function extractResponseText(response: {
+  text: () => string;
+  candidates?: Array<{
+    content?: {
+      parts?: Array<{ text?: string; thought?: boolean }>;
+    };
+  }>;
+}): string {
+  const parts = response.candidates?.[0]?.content?.parts;
+  if (Array.isArray(parts) && parts.length > 0) {
+    const answerTexts = parts
+      .filter(
+        (part) =>
+          !part.thought && typeof part.text === 'string' && part.text.length > 0
+      )
+      .map((part) => part.text as string);
+    if (answerTexts.length > 0) {
+      return answerTexts.join('');
+    }
+  }
+  return response.text();
+}
+
+function isInvalidApiKeyError(message: string): boolean {
+  return /API[_\s-]?KEY[_\s-]?INVALID|API key not valid|invalid api key|\b401\b/i.test(
+    message
+  );
+}
+
+function summarizeAiFailureReason(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  if (isInvalidApiKeyError(raw)) {
+    return 'Gemini API key was rejected (check VITE_GEMINI_API_KEY)';
+  }
+  if (/abort|timeout|timed\s+out/i.test(raw)) {
+    return 'Gemini request timed out across available models';
+  }
+  if (/429|quota|resource[_\s-]?exhausted|rate\s+limit/i.test(raw)) {
+    return 'Gemini quota/rate limit reached across available models';
+  }
+  if (/403|permission|billing|free\s+tier/i.test(raw)) {
+    return 'Gemini model access denied for this API key/tier';
+  }
+  if (/404|not\s+found|not\s+supported/i.test(raw)) {
+    return 'Configured Gemini model was not found or unsupported';
+  }
+  return 'Gemini could not analyze this page';
+}
+
+function countGroundedGroups(
+  map: Map<string, GroundedIntersectionCandidate[]>
+): number {
+  let count = 0;
+  for (const hits of map.values()) {
+    if (hits.length > 0) count++;
+  }
+  return count;
+}
+
+function pointInBbox(
+  pt: { lon: number; lat: number },
+  bbox: { west: number; south: number; east: number; north: number }
+): boolean {
+  return (
+    pt.lon >= bbox.west &&
+    pt.lon <= bbox.east &&
+    pt.lat >= bbox.south &&
+    pt.lat <= bbox.north
+  );
+}
+
+interface ModelCoordCluster {
+  center: { lon: number; lat: number };
+  bbox: { west: number; south: number; east: number; north: number };
+}
+
+function computeModelCoordinateCluster(
+  landmarks: ReadonlyArray<ParsedModelLandmark>
+): ModelCoordCluster | null {
+  const coords = landmarks
+    .filter(
+      (
+        lm
+      ): lm is ParsedModelLandmark & { approxLon: number; approxLat: number } =>
+        lm.approxLon !== undefined && lm.approxLat !== undefined
+    )
+    .map((lm) => ({ lon: lm.approxLon, lat: lm.approxLat }));
+
+  if (coords.length === 0) return null;
+
+  const sortedLon = [...coords].map((c) => c.lon).sort((a, b) => a - b);
+  const sortedLat = [...coords].map((c) => c.lat).sort((a, b) => a - b);
+  const medLon = sortedLon[Math.floor(sortedLon.length / 2)];
+  const medLat = sortedLat[Math.floor(sortedLat.length / 2)];
+
+  // Keep points within ~1.5° of the coordinate median to reject stray hallucinated points
+  const inCluster = coords.filter(
+    (c) => Math.abs(c.lon - medLon) <= 1.5 && Math.abs(c.lat - medLat) <= 1.5
+  );
+  const active = inCluster.length > 0 ? inCluster : coords;
+
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  for (const c of active) {
+    if (c.lon < minLon) minLon = c.lon;
+    if (c.lon > maxLon) maxLon = c.lon;
+    if (c.lat < minLat) minLat = c.lat;
+    if (c.lat > maxLat) maxLat = c.lat;
+  }
+
+  const centerLon = (minLon + maxLon) / 2;
+  const centerLat = (minLat + maxLat) / 2;
+  const halfLon = Math.min(0.45, Math.max(0.08, (maxLon - minLon) / 2 + 0.05));
+  const halfLat = Math.min(0.42, Math.max(0.07, (maxLat - minLat) / 2 + 0.045));
+
+  return {
+    center: { lon: centerLon, lat: centerLat },
+    bbox: {
+      west: centerLon - halfLon,
+      east: centerLon + halfLon,
+      south: centerLat - halfLat,
+      north: centerLat + halfLat
+    }
+  };
+}
+
+function buildDegradedGeminiSuggestions(
+  landmarks: ReadonlyArray<ParsedModelLandmark>,
+  groundedMap: Map<string, GroundedIntersectionCandidate[]>,
+  pdfWidth: number,
+  pdfHeight: number,
+  regionLabel: string | undefined,
+  jurisdiction: ResolvedJurisdiction | null,
+  modelCluster: ModelCoordCluster | null
+): GeorefSuggestion[] {
+  const candidates: Array<{
+    pdfX: number;
+    pdfY: number;
+    page: number;
+    lon: number;
+    lat: number;
+    confidence: number;
+    rationale: string;
+    provenance: 'gemini_grounded' | 'gemini_estimated';
+    priority: number;
+  }> = [];
+
+  landmarks.forEach((lm, idx) => {
+    const pdfX = roundCoord(lm.normX * pdfWidth);
+    const pdfY = roundCoord(lm.normY * pdfHeight);
+    const hit = groundedMap.get(`lm-${idx}`)?.[0];
+    if (hit) {
+      candidates.push({
+        pdfX,
+        pdfY,
+        page: lm.page,
+        lon: hit.lon,
+        lat: hit.lat,
+        confidence: 0.52,
+        rationale: `Matched intersection (insufficient 3-point consensus): ${hit.matchedNames}${regionLabel ? ` (${regionLabel})` : ''}`,
+        provenance: 'gemini_grounded',
+        priority: 2
+      });
+      return;
+    }
+
+    if (lm.approxLon !== undefined && lm.approxLat !== undefined) {
+      const refBbox =
+        jurisdiction && jurisdiction.source !== 'viewport'
+          ? jurisdiction.bbox
+          : modelCluster?.bbox;
+      const inRegion =
+        !refBbox ||
+        (lm.approxLon >= refBbox.west - 0.35 &&
+          lm.approxLon <= refBbox.east + 0.35 &&
+          lm.approxLat >= refBbox.south - 0.35 &&
+          lm.approxLat <= refBbox.north + 0.35);
+      if (inRegion) {
+        const name =
+          lm.street1 && lm.street2
+            ? `${lm.street1} & ${lm.street2}`
+            : lm.rationale;
+        candidates.push({
+          pdfX,
+          pdfY,
+          page: lm.page,
+          lon: lm.approxLon,
+          lat: lm.approxLat,
+          confidence: clamp01(
+            Math.min(0.45, Math.max(0.32, lm.confidence * 0.45))
+          ),
+          rationale: `Estimated landmark (road verification unavailable — review before adding): ${name}${regionLabel ? ` (${regionLabel})` : ''}`,
+          provenance: 'gemini_estimated',
+          priority: 1
+        });
+      }
+    }
+  });
+
+  if (
+    candidates.length === 0 &&
+    jurisdiction &&
+    jurisdiction.source !== 'viewport'
+  ) {
+    const lonSpan = jurisdiction.bbox.east - jurisdiction.bbox.west;
+    const latSpan = jurisdiction.bbox.north - jurisdiction.bbox.south;
+    for (const lm of landmarks) {
+      const name =
+        lm.street1 && lm.street2
+          ? `${lm.street1} & ${lm.street2}`
+          : lm.rationale;
+      candidates.push({
+        pdfX: roundCoord(lm.normX * pdfWidth),
+        pdfY: roundCoord(lm.normY * pdfHeight),
+        page: lm.page,
+        lon: jurisdiction.bbox.west + lm.normX * lonSpan,
+        lat: jurisdiction.bbox.north - lm.normY * latSpan,
+        confidence: 0.25,
+        rationale: `Estimated landmark in ${regionLabel || jurisdiction.displayName} (road match unavailable — reposition on map before adding): ${name}`,
+        provenance: 'gemini_estimated',
+        priority: 1
+      });
+    }
+  }
+
+  if (candidates.length === 0) return [];
+
+  // Prefer grounded hits first, then pick well-spaced points across the PDF up to 4 total
+  const grounded = candidates.filter((c) => c.priority === 2);
+  const estimated = candidates.filter((c) => c.priority === 1);
+  const chosen: typeof candidates = [...grounded.slice(0, 4)];
+  const pdfSpan = Math.max(pdfWidth, pdfHeight, 100);
+
+  while (chosen.length < 4 && estimated.length > 0) {
+    let bestIdx = 0;
+    let bestScore = -Infinity;
+    for (let i = 0; i < estimated.length; i++) {
+      const cand = estimated[i];
+      let minDist = Infinity;
+      for (const existing of chosen) {
+        const d = Math.hypot(
+          cand.pdfX - existing.pdfX,
+          cand.pdfY - existing.pdfY
+        );
+        if (d < minDist) minDist = d;
+      }
+      const spreadTerm = chosen.length === 0 ? 0 : minDist / pdfSpan;
+      const score = spreadTerm + cand.confidence * 0.2;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    chosen.push(estimated.splice(bestIdx, 1)[0]);
+  }
+
+  return chosen.map((item) => ({
+    id: nanoid(10),
+    pdf: {
+      x: item.pdfX,
+      y: item.pdfY,
+      page: item.page
+    },
+    map: {
+      lon: item.lon,
+      lat: item.lat
+    },
+    confidence: item.confidence,
+    rationale: item.rationale,
+    provenance: item.provenance,
+    identifiedRegion: regionLabel
+  }));
 }
 
 async function resolvePageContext(
@@ -1291,10 +1767,23 @@ function dataUrlToGenerativePart(dataUrl: string): Part | null {
 }
 
 function stripMarkdownCodeFence(raw: string): string {
-  return raw
+  const unfenced = raw
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```\s*$/i, '')
     .trim();
+
+  if (unfenced.startsWith('{') || unfenced.startsWith('[')) {
+    return unfenced;
+  }
+
+  // Tolerate stray preamble/postamble text around the JSON object
+  const firstBrace = unfenced.indexOf('{');
+  const lastBrace = unfenced.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    return unfenced.slice(firstBrace, lastBrace + 1);
+  }
+
+  return unfenced;
 }
 
 function clamp01(value: number): number {

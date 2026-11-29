@@ -89,6 +89,10 @@ export interface ConsistencySelectOptions {
   maxRotationDeviationDegrees?: number;
   /** Characteristic PDF page span in points used to enforce minimum spread. */
   pdfSpanHint?: number;
+  /** Allowed pre-refinement localization error as a fraction of PDF page span (default 0.045). */
+  inlierToleranceFraction?: number;
+  /** Maximum permitted affine singular-value anisotropy ratio (default 1.5). */
+  maxAnisotropy?: number;
 }
 
 /** Result of geometric RANSAC + affine consistency filtering over candidate landmarks. */
@@ -671,6 +675,14 @@ export function selectConsistentControlPoints<T = unknown>(
     100
   );
   const minPdfPairDist = Math.max(12, pdfSpan * 0.06);
+  const tolFraction = Math.max(
+    0.015,
+    Math.min(0.2, options.inlierToleranceFraction ?? 0.045)
+  );
+  const maxAnisotropy = Math.max(
+    1.2,
+    options.maxAnisotropy ?? MAX_AFFINE_ANISOTROPY + 0.1
+  );
 
   interface InlierEntry {
     groupIndex: number;
@@ -740,7 +752,10 @@ export function selectConsistentControlPoints<T = unknown>(
             }
           }
 
-          const inlierThresholdMeters = Math.max(45, Math.min(450, scale * 32));
+          const inlierThresholdMeters = Math.max(
+            45,
+            Math.min(4000, scale * Math.max(28, pdfSpan * tolFraction))
+          );
 
           const inliers: InlierEntry[] = [];
           for (let gk = 0; gk < validGroups.length; gk++) {
@@ -835,7 +850,10 @@ export function selectConsistentControlPoints<T = unknown>(
     const validated = refineAndValidateInliers(
       working,
       minPdfPairDist * 0.55,
-      hypothesis.scale
+      hypothesis.scale,
+      pdfSpan,
+      tolFraction,
+      maxAnisotropy
     );
     if (!validated) continue;
 
@@ -844,7 +862,7 @@ export function selectConsistentControlPoints<T = unknown>(
       working = selectWellSpacedSubset(working, maxPoints, pdfSpan);
     }
 
-    const finalCheck = computeAffineDiagnostics(working);
+    const finalCheck = computeAffineDiagnostics(working, maxAnisotropy);
     if (!finalCheck) continue;
 
     return {
@@ -864,7 +882,10 @@ export function selectConsistentControlPoints<T = unknown>(
 function refineAndValidateInliers<T>(
   initialPoints: CandidateControlPointOption<T>[],
   minAltitude: number,
-  approxScale: number
+  approxScale: number,
+  pdfSpan: number,
+  tolFraction: number,
+  maxAnisotropy: number
 ): {
   points: CandidateControlPointOption<T>[];
 } | null {
@@ -875,7 +896,7 @@ function refineAndValidateInliers<T>(
       return null;
     }
 
-    const diag = computeAffineDiagnostics(current);
+    const diag = computeAffineDiagnostics(current, maxAnisotropy);
     if (!diag) {
       if (current.length === 3) return null;
       // Try dropping the point with lowest prior confidence if affine was anisotropic
@@ -908,7 +929,11 @@ function refineAndValidateInliers<T>(
       }
     }
 
-    const pruneThreshold = Math.max(45, medianError * 2.8, approxScale * 18);
+    const pruneThreshold = Math.max(
+      45,
+      medianError * 2.8,
+      approxScale * Math.max(18, pdfSpan * tolFraction * 0.6)
+    );
     if (maxIdx >= 0 && maxErr > pruneThreshold) {
       const next = current.filter((_, idx) => idx !== maxIdx);
       if (maxTriangleAltitude(next.map((p) => p.pdf)) >= minAltitude) {
@@ -923,7 +948,10 @@ function refineAndValidateInliers<T>(
   return null;
 }
 
-function computeAffineDiagnostics(points: TransformControlPoint[]): {
+function computeAffineDiagnostics(
+  points: TransformControlPoint[],
+  maxAnisotropy = MAX_AFFINE_ANISOTROPY + 0.1
+): {
   solveResult: TransformSolveResult;
   scaleMetersPerPdfUnit: number;
   rotationDegrees: number;
@@ -962,7 +990,7 @@ function computeAffineDiagnostics(points: TransformControlPoint[]): {
   const sigmaMax = Math.sqrt((s1 + disc) / 2);
   const sigmaMin = Math.sqrt(Math.max(0, (s1 - disc) / 2));
 
-  if (!(sigmaMin > 0) || sigmaMax / sigmaMin > MAX_AFFINE_ANISOTROPY + 0.1) {
+  if (!(sigmaMin > 0) || sigmaMax / sigmaMin > maxAnisotropy) {
     return null;
   }
 

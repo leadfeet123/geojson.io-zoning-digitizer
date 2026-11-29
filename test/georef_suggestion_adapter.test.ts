@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/require-await */
 import {
   createDefaultGeorefSuggestionAdapter,
+  extractResponseText,
   GeminiGeorefSuggestionAdapter,
   HeuristicGeorefSuggestionAdapter,
   parseGeorefSuggestionResponse,
@@ -13,13 +14,15 @@ import { transformPoint, type AffineTransform } from 'app/lib/transform_engine';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const generateContentMock = vi.fn();
+const getGenerativeModelMock = vi.fn();
 
 vi.mock('@google/generative-ai', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@google/generative-ai')>();
   return {
     ...actual,
     GoogleGenerativeAI: class {
-      getGenerativeModel() {
+      getGenerativeModel(params: unknown) {
+        getGenerativeModelMock(params);
         return {
           generateContent: generateContentMock
         };
@@ -33,6 +36,7 @@ const originalFetch = globalThis.fetch;
 afterEach(() => {
   globalThis.fetch = originalFetch;
   generateContentMock.mockReset();
+  getGenerativeModelMock.mockReset();
 });
 
 describe('georef_suggestion_adapter', () => {
@@ -431,6 +435,434 @@ describe('georef_suggestion_adapter', () => {
     expect(suggestions).toHaveLength(4);
     expect(suggestions[0].provenance).toBe('geopdf');
     expect(suggestions[0].confidence).toBeGreaterThan(0.95);
+  });
+
+  it('strips thinking summary parts from Gemini responses before JSON parsing', () => {
+    const jsonPayload = JSON.stringify({
+      geographic_context: {
+        municipality: 'Evanston',
+        county: 'Unknown',
+        state: 'IL',
+        country: 'USA',
+        identified_region: 'Evanston, IL',
+        north_up: true
+      },
+      landmarks: [
+        {
+          street_1: 'Dempster St',
+          street_2: 'Dodge Ave',
+          point_2d: [420, 610],
+          approximate_lon: -87.7,
+          approximate_lat: 42.04,
+          confidence: 0.85,
+          rationale: 'Central arterial intersection'
+        }
+      ]
+    });
+
+    const extracted = extractResponseText({
+      text: () => `Thinking process: let me inspect the map...\n${jsonPayload}`,
+      candidates: [
+        {
+          content: {
+            parts: [
+              {
+                thought: true,
+                text: 'Thinking process: let me inspect the map...'
+              },
+              { text: jsonPayload }
+            ]
+          }
+        }
+      ]
+    });
+
+    const { context, landmarks } = parseStructuredGeminiLandmarks(extracted, 1);
+    expect(context.municipality).toBe('Evanston');
+    expect(context.county).toBeUndefined();
+    expect(landmarks).toHaveLength(1);
+    expect(landmarks[0].normX).toBeCloseTo(0.61, 5);
+    expect(landmarks[0].normY).toBeCloseTo(0.42, 5);
+  });
+
+  it('falls back from paid-tier gemini-4-neon (429/403) to gemini-4-hydrogen and omits deprecated temperature on Gemini 4', async () => {
+    const trueTransform: AffineTransform = {
+      type: 'affine',
+      lon: { a: 0.0000587, b: 0, c: -88.26 },
+      lat: { d: 0, e: -0.0000449, f: 40.13 }
+    };
+
+    const p1 = { x: 120, y: 120 };
+    const p2 = { x: 640, y: 120 };
+    const p3 = { x: 120, y: 480 };
+
+    // First model (gemini-4-neon) fails with free-tier 429 quota error; second (gemini-4-hydrogen) succeeds
+    generateContentMock
+      .mockRejectedValueOnce(
+        new Error(
+          '429 RESOURCE_EXHAUSTED: Gemini 4 Neon is not available on the free tier'
+        )
+      )
+      .mockResolvedValueOnce({
+        response: {
+          text: () => 'ignored when non-thought parts exist',
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { thought: true, text: 'Examining streets...' },
+                  {
+                    text: JSON.stringify({
+                      geographic_context: {
+                        municipality: 'Champaign',
+                        county: 'Unknown',
+                        state: 'Illinois (IL)',
+                        country: 'USA',
+                        identified_region: 'Champaign, IL',
+                        north_up: true
+                      },
+                      landmarks: [
+                        {
+                          street_1: 'W Bradley Ave',
+                          street_2: 'N Mattis Ave',
+                          point_2d: [200, 150],
+                          approximate_lon: -88.25,
+                          approximate_lat: 40.12,
+                          confidence: 0.9,
+                          rationale: 'NW'
+                        },
+                        {
+                          street_1: 'E Bradley Ave',
+                          street_2: 'N Neil St',
+                          point_2d: [200, 800],
+                          approximate_lon: -88.22,
+                          approximate_lat: 40.12,
+                          confidence: 0.9,
+                          rationale: 'NE'
+                        },
+                        {
+                          street_1: 'W Kirby Ave',
+                          street_2: 'S Mattis Ave',
+                          point_2d: [800, 150],
+                          approximate_lon: -88.25,
+                          approximate_lat: 40.1,
+                          confidence: 0.9,
+                          rationale: 'SW'
+                        }
+                      ]
+                    })
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      });
+
+    const mockGeocoder: GeorefGeocoder = {
+      resolveJurisdiction: vi.fn(async () => ({
+        displayName: 'Champaign, Illinois, USA',
+        center: { lon: -88.2434, lat: 40.1164 },
+        bbox: { west: -88.33, south: 40.05, east: -88.18, north: 40.18 },
+        source: 'mapbox' as const
+      })),
+      resolveIntersections: vi.fn(async () => {
+        const m = new Map();
+        m.set('lm-0', [
+          {
+            ...transformPoint(trueTransform, p1),
+            source: 'osm_intersection',
+            confidence: 0.94,
+            matchedNames: 'W Bradley Ave & N Mattis Ave'
+          }
+        ]);
+        m.set('lm-1', [
+          {
+            ...transformPoint(trueTransform, p2),
+            source: 'osm_intersection',
+            confidence: 0.94,
+            matchedNames: 'E Bradley Ave & N Neil St'
+          }
+        ]);
+        m.set('lm-2', [
+          {
+            ...transformPoint(trueTransform, p3),
+            source: 'osm_intersection',
+            confidence: 0.94,
+            matchedNames: 'W Kirby Ave & S Mattis Ave'
+          }
+        ]);
+        return m;
+      })
+    };
+
+    const adapter = new GeminiGeorefSuggestionAdapter(
+      'free-tier-key',
+      undefined,
+      mockGeocoder
+    );
+
+    const suggestions = await adapter.suggestPoints({
+      page: 1,
+      mapCenter: { lon: -74.006, lat: 40.7128 },
+      mapBounds: { west: -74.1, south: 40.6, east: -73.9, north: 40.8 },
+      pdfPageWidth: 800,
+      pdfPageHeight: 600
+    });
+
+    expect(getGenerativeModelMock).toHaveBeenCalledTimes(2);
+    const firstCall = getGenerativeModelMock.mock.calls[0][0] as {
+      model: string;
+      generationConfig: Record<string, unknown>;
+    };
+    const secondCall = getGenerativeModelMock.mock.calls[1][0] as {
+      model: string;
+      generationConfig: Record<string, unknown>;
+    };
+    expect(firstCall.model).toBe('gemini-4-neon');
+    expect(firstCall.generationConfig.temperature).toBeUndefined();
+    expect(firstCall.generationConfig.thinkingConfig).toEqual({
+      thinkingLevel: 'MEDIUM'
+    });
+    expect(secondCall.model).toBe('gemini-4-hydrogen');
+    expect(suggestions).toHaveLength(3);
+    expect(suggestions.every((s) => s.provenance === 'gemini_grounded')).toBe(
+      true
+    );
+  });
+
+  it('preserves Gemini located intersections instead of falling back to 4 viewport corners when road grounding returns empty', async () => {
+    generateContentMock.mockResolvedValueOnce({
+      response: {
+        text: () =>
+          JSON.stringify({
+            geographic_context: {
+              municipality: 'Urbana',
+              county: 'Champaign County',
+              state: 'IL',
+              country: 'USA',
+              identified_region: 'Urbana, IL',
+              north_up: true
+            },
+            landmarks: [
+              {
+                street_1: 'W University Ave',
+                street_2: 'N Lincoln Ave',
+                point_2d: [310, 290],
+                approximate_lon: -88.219,
+                approximate_lat: 40.116,
+                confidence: 0.85,
+                rationale: 'University & Lincoln'
+              },
+              {
+                street_1: 'E Main St',
+                street_2: 'N Vine St',
+                point_2d: [470, 560],
+                approximate_lon: -88.204,
+                approximate_lat: 40.111,
+                confidence: 0.82,
+                rationale: 'Main & Vine'
+              },
+              {
+                street_1: 'E Florida Ave',
+                street_2: 'S Philo Rd',
+                point_2d: [740, 710],
+                approximate_lon: -88.191,
+                approximate_lat: 40.098,
+                confidence: 0.8,
+                rationale: 'Florida & Philo'
+              }
+            ]
+          })
+      }
+    });
+
+    const failingGeocoder: GeorefGeocoder = {
+      resolveJurisdiction: vi.fn(async () => null),
+      resolveIntersections: vi.fn(async () => new Map())
+    };
+
+    const adapter = new GeminiGeorefSuggestionAdapter(
+      'test-key',
+      undefined,
+      failingGeocoder
+    );
+
+    // Viewport is in San Francisco — must NOT return 4 SF viewport corners!
+    const suggestions = await adapter.suggestPoints({
+      page: 1,
+      mapCenter: { lon: -122.45, lat: 37.76 },
+      mapBounds: { west: -122.52, south: 37.7, east: -122.39, north: 37.82 },
+      pdfPageWidth: 800,
+      pdfPageHeight: 600
+    });
+
+    expect(suggestions).toHaveLength(3);
+    expect(suggestions.every((s) => s.provenance === 'gemini_estimated')).toBe(
+      true
+    );
+    // All estimated suggestions stay honestly below 0.5 confidence for user review
+    expect(suggestions.every((s) => s.confidence < 0.5)).toBe(true);
+    // Coordinates are in Urbana, IL (around -88.2, 40.1), NOT San Francisco (-122.45)
+    expect(
+      suggestions.every((s) => s.map.lon > -88.3 && s.map.lon < -88.1)
+    ).toBe(true);
+    // PDF points reflect Gemini's actual intersection positions, NOT 0.22/0.78 corners
+    expect(suggestions.some((s) => Math.abs(s.pdf.x - 232) < 1)).toBe(true);
+    // Cluster fallback should also have attempted intersection grounding around Urbana
+    expect(failingGeocoder.resolveIntersections).toHaveBeenCalledWith(
+      expect.any(Array),
+      expect.objectContaining({ source: 'model_estimate' })
+    );
+  });
+
+  it('auto-recovers when a model returns [x, y] instead of [y, x] against grounded intersections', async () => {
+    const trueTransform: AffineTransform = {
+      type: 'affine',
+      lon: { a: 0.0000587, b: 0, c: -88.26 },
+      lat: { d: 0, e: -0.0000449, f: 40.13 }
+    };
+
+    // True unscaled PDF positions on 1000x1000 square page -> normX, normY
+    const p1 = { x: 150, y: 200 };
+    const p2 = { x: 800, y: 200 };
+    const p3 = { x: 150, y: 800 };
+    const p4 = { x: 800, y: 800 };
+
+    // Model mistakenly outputs [x, y] instead of [y, x]
+    generateContentMock.mockResolvedValue({
+      response: {
+        text: () =>
+          JSON.stringify({
+            geographic_context: {
+              municipality: 'Champaign',
+              county: 'Champaign County',
+              state: 'IL',
+              country: 'USA',
+              identified_region: 'Champaign, IL',
+              north_up: true
+            },
+            landmarks: [
+              {
+                street_1: 'A St',
+                street_2: 'B St',
+                point_2d: [150, 200], // swapped!
+                approximate_lon: -88.25,
+                approximate_lat: 40.12,
+                confidence: 0.9,
+                rationale: 'NW'
+              },
+              {
+                street_1: 'A St',
+                street_2: 'C St',
+                point_2d: [800, 200], // swapped!
+                approximate_lon: -88.21,
+                approximate_lat: 40.12,
+                confidence: 0.9,
+                rationale: 'NE'
+              },
+              {
+                street_1: 'D St',
+                street_2: 'B St',
+                point_2d: [150, 800], // swapped!
+                approximate_lon: -88.25,
+                approximate_lat: 40.09,
+                confidence: 0.9,
+                rationale: 'SW'
+              },
+              {
+                street_1: 'D St',
+                street_2: 'C St',
+                point_2d: [800, 800], // swapped!
+                approximate_lon: -88.21,
+                approximate_lat: 40.09,
+                confidence: 0.9,
+                rationale: 'SE'
+              }
+            ]
+          })
+      }
+    });
+
+    const mockGeocoder: GeorefGeocoder = {
+      resolveJurisdiction: vi.fn(async () => ({
+        displayName: 'Champaign, IL',
+        center: { lon: -88.24, lat: 40.11 },
+        bbox: { west: -88.33, south: 40.05, east: -88.18, north: 40.18 },
+        source: 'mapbox' as const
+      })),
+      resolveIntersections: vi.fn(async () => {
+        const m = new Map();
+        [p1, p2, p3, p4].forEach((pt, idx) => {
+          m.set(`lm-${idx}`, [
+            {
+              ...transformPoint(trueTransform, pt),
+              source: 'osm_intersection',
+              confidence: 0.94,
+              matchedNames: `Intersection ${idx + 1}`
+            }
+          ]);
+        });
+        return m;
+      })
+    };
+
+    const adapter = new GeminiGeorefSuggestionAdapter(
+      'test-key',
+      undefined,
+      mockGeocoder
+    );
+
+    const suggestions = await adapter.suggestPoints({
+      page: 1,
+      mapCenter: { lon: -74, lat: 40.7 },
+      mapBounds: { west: -74.1, south: 40.6, east: -73.9, north: 40.8 },
+      pdfPageWidth: 1000,
+      pdfPageHeight: 1000
+    });
+
+    expect(suggestions).toHaveLength(4);
+    expect(suggestions.every((s) => s.provenance === 'gemini_grounded')).toBe(
+      true
+    );
+    const nw = suggestions.find((s) => s.pdf.x === 150 && s.pdf.y === 200);
+    expect(nw).toBeDefined();
+    expect(nw!.map.lon).toBeCloseTo(transformPoint(trueTransform, p1).lon, 6);
+
+    const filtered = await adapter.suggestPoints({
+      page: 1,
+      mapCenter: { lon: -74, lat: 40.7 },
+      mapBounds: { west: -74.1, south: 40.6, east: -73.9, north: 40.8 },
+      pdfPageWidth: 1000,
+      pdfPageHeight: 1000,
+      excludedRegions: [{ x: 140, y: 190, width: 20, height: 20 }]
+    });
+    expect(filtered).toHaveLength(3);
+    expect(filtered.every((s) => s.provenance === 'gemini_grounded')).toBe(
+      true
+    );
+    expect(filtered.some((s) => s.pdf.x === 150 && s.pdf.y === 200)).toBe(
+      false
+    );
+  });
+
+  it('attaches a sanitized diagnostic message when every Gemini model fails', async () => {
+    generateContentMock.mockRejectedValue(
+      new Error('401 API_KEY_INVALID: API key not valid')
+    );
+
+    const adapter = new GeminiGeorefSuggestionAdapter('bad-key');
+    const suggestions = await adapter.suggestPoints({
+      page: 1,
+      mapCenter: { lon: -122.45, lat: 37.76 },
+      mapBounds: { west: -122.52, south: 37.7, east: -122.39, north: 37.82 }
+    });
+
+    // Invalid API key should fail fast without retrying all 6 fallback models
+    expect(getGenerativeModelMock).toHaveBeenCalledTimes(1);
+    expect(suggestions).toHaveLength(4);
+    expect(suggestions.every((s) => s.provenance === 'heuristic')).toBe(true);
+    expect(suggestions[0].diagnosticMessage).toContain('API key');
   });
 
   it('filters out georeference suggestions falling inside excluded PDF regions', async () => {

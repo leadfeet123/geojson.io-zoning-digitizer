@@ -1,9 +1,11 @@
 /* eslint-disable @typescript-eslint/require-await */
 import {
   buildJurisdictionSearchQueries,
+  buildOverpassStreetRegex,
   DefaultGeorefGeocoder,
   findIntersectionsFromOsmWays,
   parseStreetSignature,
+  sanitizeRegionValue,
   type OsmRoadWay
 } from 'app/lib/georef_geocoder';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -193,5 +195,119 @@ describe('georef_geocoder', () => {
 
     expect(intersections.get('lm1')?.[0].lon).toBeCloseTo(-89.649, 5);
     expect(intersections.get('lm1')?.[0].lat).toBeCloseTo(39.798, 5);
+  });
+
+  it('strips LLM placeholder values like Unknown/N/A and formats Overpass POSIX ERE regex without generic stopwords', () => {
+    expect(sanitizeRegionValue('Unknown')).toBe('');
+    expect(sanitizeRegionValue('N/A')).toBe('');
+    expect(sanitizeRegionValue('Not specified')).toBe('');
+    expect(sanitizeRegionValue('Cook County')).toBe('Cook County');
+
+    const queries = buildJurisdictionSearchQueries({
+      municipality: 'City of Evanston',
+      county: 'Unknown',
+      state: 'Illinois (IL)',
+      country: 'USA'
+    });
+    expect(queries[0]).toBe('City of Evanston, Illinois (IL), USA');
+    expect(queries.every((q) => !/unknown/i.test(q))).toBe(true);
+
+    const regex = buildOverpassStreetRegex([
+      { id: 'q1', street1: 'State Route 45', street2: 'W Springfield Ave' }
+    ]);
+    expect(regex).not.toBeNull();
+    expect(regex).toContain('(^|[^0-9])45([^0-9]|$)');
+    expect(regex).not.toContain('\\b');
+    expect(regex).not.toMatch(/\bstate\b|\broute\b/i);
+    expect(regex).toContain('springfield');
+  });
+
+  it('tolerates single-character street typos when matching OSM intersections', () => {
+    const ways: OsmRoadWay[] = [
+      {
+        id: 1,
+        nodes: [10, 11],
+        tags: { name: 'West Springfield Avenue' },
+        geometry: [
+          { lon: -88.25, lat: 40.1125 },
+          { lon: -88.23, lat: 40.1125 }
+        ]
+      },
+      {
+        id: 2,
+        nodes: [20, 21],
+        tags: { name: 'South Mattis Avenue' },
+        geometry: [
+          { lon: -88.245, lat: 40.105 },
+          { lon: -88.245, lat: 40.12 }
+        ]
+      }
+    ];
+
+    const matches = findIntersectionsFromOsmWays(ways, [
+      { id: 'typo', street1: 'W Springfeild Ave', street2: 'S Mattis Ave' }
+    ]);
+    expect(matches.get('typo')).toHaveLength(1);
+    expect(matches.get('typo')![0].lon).toBeCloseTo(-88.245, 5);
+  });
+
+  it('falls back to Mapbox Geocoding v6 (not v5) for intersections when Overpass returns empty', async () => {
+    const requestedUrls: string[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+
+      if (url.includes('overpass') || url.includes('mail.ru')) {
+        return { ok: false, status: 504 } as Response;
+      }
+
+      if (url.startsWith('https://api.mapbox.com/search/geocode/v6/forward')) {
+        return {
+          ok: true,
+          json: async () => ({
+            features: [
+              {
+                geometry: { coordinates: [-88.2434, 40.1125] },
+                properties: {
+                  name: 'W Springfield Ave & S Neil St',
+                  full_address:
+                    'W Springfield Ave & S Neil St, Champaign, Illinois 61820, United States',
+                  feature_type: 'address'
+                }
+              }
+            ]
+          })
+        } as Response;
+      }
+
+      return { ok: false, status: 404 } as Response;
+    });
+
+    const geocoder = new DefaultGeorefGeocoder('pk.test-token');
+    const intersections = await geocoder.resolveIntersections(
+      [{ id: 'lm0', street1: 'W Springfield Ave', street2: 'S Neil St' }],
+      {
+        displayName: 'Current map viewport',
+        center: { lon: -88.24, lat: 40.11 },
+        bbox: { west: -88.3, south: 40.05, east: -88.18, north: 40.17 },
+        source: 'viewport'
+      }
+    );
+
+    const mapboxCall = requestedUrls.find((u) => {
+      try {
+        return new URL(u).hostname === 'api.mapbox.com';
+      } catch {
+        return false;
+      }
+    });
+    expect(mapboxCall).toBeDefined();
+    expect(mapboxCall).toContain('/search/geocode/v6/forward');
+    expect(mapboxCall).not.toContain('/geocoding/v5/');
+    expect(mapboxCall).not.toContain('Current%20map%20viewport');
+
+    expect(intersections.get('lm0')).toHaveLength(1);
+    expect(intersections.get('lm0')![0].lon).toBeCloseTo(-88.2434, 5);
+    expect(intersections.get('lm0')![0].lat).toBeCloseTo(40.1125, 5);
   });
 });

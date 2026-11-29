@@ -382,6 +382,12 @@ export function parseEmbeddedGeoPdfControlPoints(
   viewport: PdfViewportLike
 ): EmbeddedGeoPdfPoint[] {
   try {
+    if (
+      !containsAsciiBytes(pdfBytes, '/GPTS') &&
+      !containsAsciiBytes(pdfBytes, '/ObjStm')
+    ) {
+      return [];
+    }
     const objectMap = extractPdfObjects(pdfBytes);
     const fullText = Array.from(objectMap.values()).join('\n');
 
@@ -661,6 +667,25 @@ function decodeLatin1(bytes: Uint8Array): string {
   return parts.join('');
 }
 
+function containsAsciiBytes(haystack: Uint8Array, needle: string): boolean {
+  const nLen = needle.length;
+  if (nLen === 0 || haystack.length < nLen) return false;
+  const first = needle.charCodeAt(0);
+  const limit = haystack.length - nLen;
+  for (let i = 0; i <= limit; i++) {
+    if (haystack[i] !== first) continue;
+    let matched = true;
+    for (let j = 1; j < nLen; j++) {
+      if (haystack[i + j] !== needle.charCodeAt(j)) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return true;
+  }
+  return false;
+}
+
 function wrapDegrees(angle: number): number {
   let wrapped = ((((angle + 180) % 360) + 360) % 360) - 180;
   if (wrapped === -180) wrapped = 180;
@@ -747,7 +772,7 @@ export async function extractPdfPageGeorefData(
         );
         const renderScale = Math.min(
           3.0,
-          Math.max(1.25, TARGET_HIGH_RES_LONG_EDGE_PX / maxDim)
+          Math.max(0.4, TARGET_HIGH_RES_LONG_EDGE_PX / maxDim)
         );
         const renderViewport = pdfPage.getViewport({ scale: renderScale });
         const offscreen = document.createElement('canvas');

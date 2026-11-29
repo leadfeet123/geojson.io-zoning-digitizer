@@ -149,4 +149,69 @@ describe('ControlPointsPanel georef suggestions', () => {
       root.unmount();
     });
   });
+
+  it('shows a helpful error instead of falling back to corners when no PDF is open', async () => {
+    const store = createStore();
+    store.set(activePdfPageAtom, 1);
+
+    const fakeMap = {
+      getCenter: () => ({ lng: -74.006, lat: 40.7128 }),
+      getBounds: () => ({
+        getWest: () => -74.1,
+        getSouth: () => 40.6,
+        getEast: () => -73.9,
+        getNorth: () => 40.8
+      }),
+      getZoom: () => 10,
+      fitBounds: vi.fn(),
+      flyTo: vi.fn(),
+      getCanvas: () => document.createElement('canvas'),
+      once: vi.fn(),
+      off: vi.fn()
+    };
+
+    const suggestSpy = vi.spyOn(
+      defaultGeorefSuggestionAdapter,
+      'suggestPoints'
+    );
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        <Provider store={store}>
+          <MapContext.Provider value={{ map: fakeMap } as unknown as PMap}>
+            <ControlPointsPanel />
+          </MapContext.Provider>
+        </Provider>
+      );
+    });
+
+    const toggleBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button')
+    ).find((btn) => btn.textContent?.includes('Show AI Suggestion'));
+    act(() => {
+      toggleBtn!.click();
+    });
+
+    const suggestBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button')
+    ).find((btn) => btn.textContent?.includes('Suggest Points'));
+
+    await act(async () => {
+      suggestBtn!.click();
+      await Promise.resolve();
+    });
+
+    expect(suggestSpy).not.toHaveBeenCalled();
+    expect(container.textContent).toContain(
+      'Open a PDF before requesting AI suggestions'
+    );
+
+    act(() => {
+      root.unmount();
+    });
+  });
 });
