@@ -294,7 +294,13 @@ describe('georef_geocoder', () => {
       }
     );
 
-    const mapboxCall = requestedUrls.find((u) => u.includes('api.mapbox.com'));
+    const mapboxCall = requestedUrls.find((u) => {
+      try {
+        return new URL(u).hostname === 'api.mapbox.com';
+      } catch {
+        return false;
+      }
+    });
     expect(mapboxCall).toBeDefined();
     expect(mapboxCall).toContain('/search/geocode/v6/forward');
     expect(mapboxCall).not.toContain('/geocoding/v5/');
