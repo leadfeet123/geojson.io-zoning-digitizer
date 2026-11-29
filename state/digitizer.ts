@@ -1,5 +1,6 @@
 import { atom } from 'jotai';
 import type { LegendResult } from 'app/lib/ocr_adapter';
+import type { PdfExcludedRegion } from 'app/lib/pdf_exclusion';
 
 export interface ActivePdfState {
   file: File;
@@ -20,9 +21,7 @@ export function clampDigitizerPdfPaneWidth(
 ): number {
   const largestAllowedWidth = Math.max(
     DIGITIZER_MIN_PANE_WIDTH,
-    workspaceWidth -
-      DIGITIZER_MIN_PANE_WIDTH -
-      DIGITIZER_SPLIT_RESIZER_WIDTH
+    workspaceWidth - DIGITIZER_MIN_PANE_WIDTH - DIGITIZER_SPLIT_RESIZER_WIDTH
   );
 
   return Math.min(
@@ -60,3 +59,8 @@ export const activePdfPageAtom = atom(1);
  * Structured legend extracted via AI (Phase 3).
  */
 export const extractedLegendAtom = atom<LegendResult | null>(null);
+
+/**
+ * User-defined rectangular regions on PDF pages excluded from all PDF analysis.
+ */
+export const pdfExcludedRegionsAtom = atom<PdfExcludedRegion[]>([]);

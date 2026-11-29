@@ -3,6 +3,11 @@ import {
   defaultGeorefSuggestionAdapter,
   type GeorefSuggestion
 } from 'app/lib/georef_suggestion_adapter';
+import {
+  getExcludedRegionsForPage,
+  maskExcludedRectsOnCanvas,
+  scalePdfRects
+} from 'app/lib/pdf_exclusion';
 import { MapContext } from 'app/context/map_context';
 import mapboxgl from 'mapbox-gl';
 import { useMove } from '@react-aria/interactions';
@@ -27,7 +32,8 @@ import {
 import {
   activePdfAtom,
   activePdfPageAtom,
-  digitizerWorkspaceViewAtom
+  digitizerWorkspaceViewAtom,
+  pdfExcludedRegionsAtom
 } from 'state/digitizer';
 
 const COLLAPSED_PANEL_HEIGHT = 40;
@@ -98,6 +104,7 @@ export function ControlPointsPanel({
   const [pendingPdfPoint, setPendingPdfPoint] = useAtom(pendingPdfPointAtom);
   const activePdf = useAtomValue(activePdfAtom);
   const [activePdfPage, setActivePdfPage] = useAtom(activePdfPageAtom);
+  const excludedRegions = useAtomValue(pdfExcludedRegionsAtom);
   const [workspaceView] = useAtom(digitizerWorkspaceViewAtom);
   const [suggestions, setSuggestions] = useAtom(georefSuggestionsAtom);
   const [isSuggesting, setIsSuggesting] = useState(false);
@@ -415,6 +422,10 @@ export function ControlPointsPanel({
         return;
       }
 
+      const excludedOnPage = getExcludedRegionsForPage(
+        excludedRegions,
+        activePdfPage
+      );
       let base64Image: string | undefined;
       let imageWidth: number | undefined;
       let imageHeight: number | undefined;
@@ -424,7 +435,7 @@ export function ControlPointsPanel({
         `canvas[data-pdf-page="${activePdfPage}"]`
       );
       if (canvas) {
-        base64Image = canvas.toDataURL('image/png');
+        const scale = Number(canvas.dataset.pdfScale) || 1;
         imageWidth = canvas.width;
         imageHeight = canvas.height;
         const parsedPageW = Number(canvas.dataset.pdfPageWidth);
@@ -433,9 +444,37 @@ export function ControlPointsPanel({
           pdfPageWidth = parsedPageW;
           pdfPageHeight = parsedPageH;
         } else {
-          const scale = Number(canvas.dataset.pdfScale) || 1;
           pdfPageWidth = canvas.width / scale;
           pdfPageHeight = canvas.height / scale;
+        }
+
+        if (
+          excludedOnPage.length > 0 &&
+          canvas.width > 0 &&
+          canvas.height > 0
+        ) {
+          const maskedCanvas = document.createElement('canvas');
+          maskedCanvas.width = canvas.width;
+          maskedCanvas.height = canvas.height;
+          let maskedCtx: CanvasRenderingContext2D | null = null;
+          try {
+            maskedCtx = maskedCanvas.getContext('2d');
+          } catch {
+            maskedCtx = null;
+          }
+          if (maskedCtx && typeof maskedCtx.drawImage === 'function') {
+            maskedCtx.drawImage(canvas, 0, 0);
+            maskExcludedRectsOnCanvas(
+              maskedCanvas,
+              scalePdfRects(excludedOnPage, scale),
+              'white'
+            );
+            base64Image = maskedCanvas.toDataURL('image/png');
+          } else {
+            base64Image = canvas.toDataURL('image/png');
+          }
+        } else {
+          base64Image = canvas.toDataURL('image/png');
         }
       }
 
@@ -458,7 +497,10 @@ export function ControlPointsPanel({
           pdfPageWidth,
           pdfPageHeight,
           pdfFile: activePdf?.file,
-          sourceName: activePdf?.file.name
+          sourceName: activePdf?.file.name,
+          ...(excludedOnPage.length > 0
+            ? { excludedRegions: excludedOnPage }
+            : {})
         });
 
       const ordered = [...nextSuggestions].sort(

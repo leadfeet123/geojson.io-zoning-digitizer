@@ -31,6 +31,8 @@ export interface SpatialExtractionOptions {
   maxDeltaE?: number;
   /** Text bounding boxes in canvas pixel space to heal label cutouts inside zones. */
   textMaskBoxes?: ReadonlyArray<CanvasTextMaskBox>;
+  /** Excluded bounding boxes in canvas pixel space to ignore completely during contour extraction. */
+  excludedBoxes?: ReadonlyArray<CanvasTextMaskBox>;
 }
 
 /** Extracted polygon ring (and optional interior holes) in canvas pixel coordinates. */
@@ -424,6 +426,7 @@ export class OpenCvExtractionEngine implements SpatialExtractionEngine {
     let hsv: any = null;
     let zoneIndexBuffer: Int16Array | null = null;
     let textBoxMaskBytes: Uint8Array | null = null;
+    let excludedMaskBytes: Uint8Array | null = null;
     const zoneConfSums = new Float64Array(legend.length);
     const zoneConfCounts = new Uint32Array(legend.length);
 
@@ -437,7 +440,30 @@ export class OpenCvExtractionEngine implements SpatialExtractionEngine {
       zoneIndexBuffer = new Int16Array(totalPixels).fill(-1);
       const rawData = imageData.data;
 
+      if (options.excludedBoxes && options.excludedBoxes.length > 0) {
+        excludedMaskBytes = new Uint8Array(totalPixels);
+        for (const box of options.excludedBoxes) {
+          if (box.width <= 0 || box.height <= 0) continue;
+          const x0 = Math.max(0, Math.floor(box.x));
+          const y0 = Math.max(0, Math.floor(box.y));
+          const x1 = Math.min(
+            imageData.width - 1,
+            Math.ceil(box.x + box.width) - 1
+          );
+          const y1 = Math.min(
+            imageData.height - 1,
+            Math.ceil(box.y + box.height) - 1
+          );
+          if (x1 < x0 || y1 < y0) continue;
+          for (let y = y0; y <= y1; y++) {
+            const rowStart = y * imageData.width;
+            excludedMaskBytes.fill(255, rowStart + x0, rowStart + x1 + 1);
+          }
+        }
+      }
+
       for (let p = 0; p < totalPixels; p++) {
+        if (excludedMaskBytes && excludedMaskBytes[p] !== 0) continue;
         const off = p * 4;
         if (rawData[off + 3] < 96) continue;
         const classified = lut.classifyPixel(
@@ -468,6 +494,13 @@ export class OpenCvExtractionEngine implements SpatialExtractionEngine {
           for (let y = y0; y <= y1; y++) {
             const rowStart = y * imageData.width;
             textBoxMaskBytes.fill(255, rowStart + x0, rowStart + x1 + 1);
+          }
+        }
+        if (excludedMaskBytes) {
+          for (let p = 0; p < totalPixels; p++) {
+            if (excludedMaskBytes[p] !== 0) {
+              textBoxMaskBytes[p] = 0;
+            }
           }
         }
       }
@@ -545,6 +578,40 @@ export class OpenCvExtractionEngine implements SpatialExtractionEngine {
         }
       } else {
         mask = buildHsvFallbackMask(hsv, item.color);
+        if (
+          options.excludedBoxes &&
+          options.excludedBoxes.length > 0 &&
+          typeof cv.matFromArray === 'function' &&
+          typeof cv.bitwise_and === 'function'
+        ) {
+          const keepBytes = new Uint8Array(canvasRows * canvasCols).fill(255);
+          for (const box of options.excludedBoxes) {
+            if (box.width <= 0 || box.height <= 0) continue;
+            const x0 = Math.max(0, Math.floor(box.x));
+            const y0 = Math.max(0, Math.floor(box.y));
+            const x1 = Math.min(
+              canvasCols - 1,
+              Math.ceil(box.x + box.width) - 1
+            );
+            const y1 = Math.min(
+              canvasRows - 1,
+              Math.ceil(box.y + box.height) - 1
+            );
+            if (x1 < x0 || y1 < y0) continue;
+            for (let y = y0; y <= y1; y++) {
+              const rowStart = y * canvasCols;
+              keepBytes.fill(0, rowStart + x0, rowStart + x1 + 1);
+            }
+          }
+          const keepMat = cv.matFromArray(
+            canvasRows,
+            canvasCols,
+            cv.CV_8UC1,
+            keepBytes
+          );
+          cv.bitwise_and(mask, keepMat, mask);
+          keepMat.delete();
+        }
       }
 
       const meanZoneConfidence =

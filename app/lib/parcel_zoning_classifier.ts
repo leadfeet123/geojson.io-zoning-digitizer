@@ -9,6 +9,10 @@ import {
 } from 'app/lib/color_calibration';
 import { newFeatureId } from 'app/lib/id';
 import type { LegendResult } from 'app/lib/ocr_adapter';
+import {
+  clipMultiPolygonAgainstPdfRects,
+  type PdfRect
+} from 'app/lib/pdf_exclusion';
 import type { VectorExtractedPolygon } from 'app/lib/pdf_vector_extractor';
 import {
   computePdfPageBoundsOnMap,
@@ -39,6 +43,7 @@ export interface ParcelZoningClassificationOptions {
   vectorPolygons?: ReadonlyArray<VectorExtractedPolygon>;
   rasterImage?: RgbaImageLike | null;
   rasterScale?: number;
+  excludedRegions?: ReadonlyArray<PdfRect>;
   mode?: 'classify_parcels' | 'dissolve_parcels';
   marginMeters?: number;
   onStatus?: (message: string) => void;
@@ -191,6 +196,7 @@ export async function classifyParcelsFromPdfZoning(
     vectorPolygons = [],
     rasterImage = null,
     rasterScale = 1,
+    excludedRegions = [],
     mode = 'classify_parcels',
     marginMeters = 25,
     onStatus
@@ -263,14 +269,30 @@ export async function classifyParcelsFromPdfZoning(
       continue;
     }
 
+    let evalPdfMultiPoly = pdfMultiPoly;
+    let evalPdfStats = pdfStats;
+    if (excludedRegions.length > 0) {
+      evalPdfMultiPoly = clipMultiPolygonAgainstPdfRects(
+        pdfMultiPoly,
+        excludedRegions
+      );
+      evalPdfStats = computeMultiPolyPdfBoundsAndArea(evalPdfMultiPoly);
+      if (
+        evalPdfStats.area <= 1e-6 ||
+        evalPdfStats.area < pdfStats.area * 0.15
+      ) {
+        continue;
+      }
+    }
+
     inBoundsParcelCount++;
 
     let decision =
       indexedVectors !== null
         ? evaluateParcelAgainstVectors(
-            pdfMultiPoly,
-            pdfStats.bbox,
-            pdfStats.area,
+            evalPdfMultiPoly,
+            evalPdfStats.bbox,
+            evalPdfStats.area,
             indexedVectors,
             legend
           )
@@ -278,7 +300,7 @@ export async function classifyParcelsFromPdfZoning(
 
     if (!decision && rasterImage && rasterScale > 0) {
       decision = evaluateParcelAgainstRaster(
-        pdfMultiPoly,
+        evalPdfMultiPoly,
         rasterImage,
         rasterScale,
         lut,

@@ -432,4 +432,20 @@ describe('georef_suggestion_adapter', () => {
     expect(suggestions[0].provenance).toBe('geopdf');
     expect(suggestions[0].confidence).toBeGreaterThan(0.95);
   });
+
+  it('filters out georeference suggestions falling inside excluded PDF regions', async () => {
+    const adapter = new HeuristicGeorefSuggestionAdapter();
+    // Default PDF dims 612x792 -> lower-left placeholder is near (134.64, 617.76)
+    const suggestions = await adapter.suggestPoints({
+      page: 1,
+      mapCenter: { lon: -83.04, lat: 39.98 },
+      mapBounds: { west: -83.08, south: 39.95, east: -83.0, north: 40.01 },
+      excludedRegions: [{ x: 0, y: 500, width: 250, height: 292 }]
+    });
+
+    expect(suggestions).toHaveLength(3);
+    expect(suggestions.every((s) => !(s.pdf.x <= 250 && s.pdf.y >= 500))).toBe(
+      true
+    );
+  });
 });

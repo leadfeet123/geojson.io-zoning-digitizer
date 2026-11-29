@@ -10,7 +10,9 @@ import {
   type GeorefGeocoder,
   type GroundedIntersectionCandidate
 } from 'app/lib/georef_geocoder';
+import { isPointInAnyPdfRect, type PdfRect } from 'app/lib/pdf_exclusion';
 import {
+  classifyPdfTextItems,
   extractPdfPageGeorefData,
   inferVectorStreetCrossings,
   renderPdfLandmarkCrops,
@@ -90,6 +92,8 @@ export interface GeorefSuggestionRequest {
   sourceName?: string;
   /** Optional pre-extracted PDF page context. */
   extractedContext?: ExtractedPdfPageContext | null;
+  /** Optional PDF rectangular regions in unscaled page points to exclude from analysis. */
+  excludedRegions?: ReadonlyArray<PdfRect>;
 }
 
 /** Adapter contract for suggesting georeference control point pairs. */
@@ -372,15 +376,22 @@ export class RemoteGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
     }
 
     const payload = (await response.json()) as RemoteGeorefSuggestionResponse;
+    const excludedRegions = request.excludedRegions ?? [];
 
-    return payload.suggestions.map((suggestion) => ({
-      id: nanoid(10),
-      pdf: suggestion.pdf,
-      map: suggestion.map,
-      confidence: suggestion.confidence,
-      rationale: suggestion.rationale,
-      provenance: 'proxy'
-    }));
+    return payload.suggestions
+      .filter(
+        (suggestion) =>
+          excludedRegions.length === 0 ||
+          !isPointInAnyPdfRect(suggestion.pdf, excludedRegions)
+      )
+      .map((suggestion) => ({
+        id: nanoid(10),
+        pdf: suggestion.pdf,
+        map: suggestion.map,
+        confidence: suggestion.confidence,
+        rationale: suggestion.rationale,
+        provenance: 'proxy'
+      }));
   }
 }
 
@@ -403,6 +414,7 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
       request,
       context
     );
+    const excludedRegions = request.excludedRegions ?? [];
 
     // 1. Exact embedded GeoPDF registration metadata takes priority when present
     if (context && context.embeddedGeoPoints.length >= 3) {
@@ -450,10 +462,18 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
         GEMINI_TIMEOUT_MS
       );
 
-      const { context: geoContext, landmarks } = parseStructuredGeminiLandmarks(
-        rawResponseText,
-        request.page
-      );
+      const { context: geoContext, landmarks: rawLandmarks } =
+        parseStructuredGeminiLandmarks(rawResponseText, request.page);
+      const landmarks =
+        excludedRegions.length > 0
+          ? rawLandmarks.filter(
+              (lm) =>
+                !isPointInAnyPdfRect(
+                  { x: lm.normX * pdfWidth, y: lm.normY * pdfHeight },
+                  excludedRegions
+                )
+            )
+          : rawLandmarks;
 
       if (landmarks.length === 0) {
         return this.fallback.suggestPoints({
@@ -603,7 +623,8 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
             genAI,
             request.pdfFile,
             request.page,
-            finalPoints
+            finalPoints,
+            excludedRegions
           );
         }
 
@@ -743,7 +764,8 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
       map: { lon: number; lat: number };
       residualMeters: number;
       meta: TMeta;
-    }>
+    }>,
+    excludedRegions: ReadonlyArray<PdfRect> = []
   ): Promise<typeof points> {
     try {
       const targets = points.map((pt, idx) => ({
@@ -754,7 +776,8 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
       const crops: PdfLandmarkCrop[] = await renderPdfLandmarkCrops(
         pdfFile,
         page,
-        targets
+        targets,
+        excludedRegions
       );
       if (crops.length !== points.length) {
         return points;
@@ -819,12 +842,20 @@ export class GeminiGeorefSuggestionAdapter implements GeorefSuggestionAdapter {
           return pt;
         }
 
+        const nextPdf = {
+          x: crop.cropMinX + (cx / 1000) * crop.cropWidth,
+          y: crop.cropMinY + (cy / 1000) * crop.cropHeight
+        };
+        if (
+          excludedRegions.length > 0 &&
+          isPointInAnyPdfRect(nextPdf, excludedRegions)
+        ) {
+          return pt;
+        }
+
         return {
           ...pt,
-          pdf: {
-            x: crop.cropMinX + (cx / 1000) * crop.cropWidth,
-            y: crop.cropMinY + (cy / 1000) * crop.cropHeight
-          }
+          pdf: nextPdf
         };
       });
 
@@ -1020,7 +1051,15 @@ export class HeuristicGeorefSuggestionAdapter implements GeorefSuggestionAdapter
       }
     ];
 
-    return templates.map((template) => ({
+    const excludedRegions = request.excludedRegions ?? [];
+    const filteredTemplates =
+      excludedRegions.length > 0
+        ? templates.filter(
+            (template) => !isPointInAnyPdfRect(template.pdf, excludedRegions)
+          )
+        : templates;
+
+    return filteredTemplates.map((template) => ({
       id: nanoid(10),
       pdf: {
         ...template.pdf,
@@ -1167,11 +1206,40 @@ function buildLandmarkExtractionPrompt(
 async function resolvePageContext(
   request: GeorefSuggestionRequest
 ): Promise<ExtractedPdfPageContext | null> {
+  const excludedRegions = request.excludedRegions ?? [];
   if (request.extractedContext !== undefined) {
-    return request.extractedContext;
+    const ctx = request.extractedContext;
+    if (!ctx || excludedRegions.length === 0) {
+      return ctx;
+    }
+    const filteredAll = ctx.allTextItems.filter(
+      (item) => !isPointInAnyPdfRect({ x: item.x, y: item.y }, excludedRegions)
+    );
+    const reclassified =
+      filteredAll.length > 0
+        ? classifyPdfTextItems(filteredAll, excludedRegions)
+        : null;
+    return {
+      ...ctx,
+      embeddedGeoPoints: ctx.embeddedGeoPoints.filter(
+        (pt) => !isPointInAnyPdfRect(pt.pdf, excludedRegions)
+      ),
+      allTextItems: filteredAll,
+      streetTextItems: ctx.streetTextItems.filter(
+        (item) =>
+          !isPointInAnyPdfRect({ x: item.x, y: item.y }, excludedRegions)
+      ),
+      titleTextCandidates: reclassified
+        ? reclassified.titleTextCandidates
+        : ctx.titleTextCandidates
+    };
   }
   if (request.pdfFile) {
-    return extractPdfPageGeorefData(request.pdfFile, request.page);
+    return extractPdfPageGeorefData(
+      request.pdfFile,
+      request.page,
+      excludedRegions
+    );
   }
   return null;
 }

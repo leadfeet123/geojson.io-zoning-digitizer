@@ -101,4 +101,43 @@ endobj
     expect(upperRight!.map.lon).toBeCloseTo(-88.218, 5);
     expect(upperRight!.map.lat).toBeCloseTo(40.125, 5);
   });
+
+  it('ignores street labels and firm addresses inside excluded PDF tables/title blocks', () => {
+    const rawItems = [
+      {
+        str: 'GRANDVIEW HEIGHTS ZONING MAP',
+        transform: [16, 0, 0, 16, 350, 560],
+        width: 220,
+        height: 16
+      },
+      {
+        str: 'W FIRST AVE',
+        transform: [9, 0, 0, 9, 300, 350],
+        width: 65,
+        height: 9
+      },
+      // Address inside a bottom-left engineering firm / condo table (PDF y=60 -> viewport y=552)
+      {
+        str: '5500 NEW ALBANY RD',
+        transform: [8, 0, 0, 8, 40, 60],
+        width: 90,
+        height: 8
+      },
+      {
+        str: '1000 URLIN AVE CONDO TABLE',
+        transform: [8, 0, 0, 8, 40, 90],
+        width: 120,
+        height: 8
+      }
+    ];
+
+    const merged = extractAndMergePdfTextItems(rawItems, letterViewport);
+    const { titleTextCandidates, streetTextItems } = classifyPdfTextItems(
+      merged,
+      [{ x: 0, y: 480, width: 260, height: 132 }]
+    );
+
+    expect(titleTextCandidates).toContain('GRANDVIEW HEIGHTS ZONING MAP');
+    expect(streetTextItems.map((s) => s.text)).toEqual(['W FIRST AVE']);
+  });
 });

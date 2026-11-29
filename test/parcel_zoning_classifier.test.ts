@@ -211,4 +211,64 @@ describe('parcel_zoning_classifier', () => {
     expect(dissolved.features[0].properties.raw_zoning_label).toBe('R-1');
     expect(validateFeatureCollection(dissolved.features)).toEqual([]);
   });
+
+  it('skips parcels covered by excluded PDF tables or legends and classifies uncovered map parcels', async () => {
+    const parcels = [
+      makeParcelFeatureFromPdfRect(10, 10, 30, 30), // Valid map parcel (R-1)
+      makeParcelFeatureFromPdfRect(10, 150, 60, 190) // Parcel located underneath a bottom-left PDF condo table!
+    ];
+    const parcelBlob = new Blob([
+      JSON.stringify({ type: 'FeatureCollection', features: parcels })
+    ]);
+
+    const vectorPolygons = [
+      {
+        legendItem: legend.zones[0],
+        zoneIndex: 0,
+        outerRing: [
+          { x: 10, y: 10 },
+          { x: 30, y: 10 },
+          { x: 30, y: 30 },
+          { x: 10, y: 30 },
+          { x: 10, y: 10 }
+        ],
+        holes: [],
+        pdfArea: 400,
+        confidence: 0.95
+      },
+      {
+        // Colored header/swatch drawn inside the excluded table area
+        legendItem: legend.zones[1],
+        zoneIndex: 1,
+        outerRing: [
+          { x: 10, y: 150 },
+          { x: 60, y: 150 },
+          { x: 60, y: 190 },
+          { x: 10, y: 190 },
+          { x: 10, y: 150 }
+        ],
+        holes: [],
+        pdfArea: 2000,
+        confidence: 0.95
+      }
+    ];
+
+    const result = await classifyParcelsFromPdfZoning({
+      parcelFile: parcelBlob,
+      transform: affineTransform,
+      pdfPageWidth: 200,
+      pdfPageHeight: 200,
+      legend,
+      sourceName: 'zoning_with_table.pdf',
+      vectorPolygons,
+      excludedRegions: [{ x: 0, y: 140, width: 100, height: 60 }],
+      mode: 'classify_parcels'
+    });
+
+    expect(result.scannedParcelCount).toBe(2);
+    expect(result.inBoundsParcelCount).toBe(1);
+    expect(result.classifiedParcelCount).toBe(1);
+    expect(result.features).toHaveLength(1);
+    expect(result.features[0].properties.raw_zoning_label).toBe('R-1');
+  });
 });
