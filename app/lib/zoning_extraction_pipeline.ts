@@ -1,5 +1,8 @@
 import { rewindGeometry } from '@placemarkio/geojson-rewind';
-import { calibrateLegendSwatches } from 'app/lib/color_calibration';
+import {
+  calibrateLegendSwatches,
+  type VectorLegendSwatch
+} from 'app/lib/color_calibration';
 import { newFeatureId } from 'app/lib/id';
 import {
   ocrAdapter,
@@ -23,7 +26,9 @@ import {
   type ParcelExtractionMode
 } from 'app/lib/parcel_zoning_classifier';
 import {
-  extractVectorZoningFromPage,
+  analyzePdfVectorCoverage,
+  extractVectorLegendSwatchesFromOperatorList,
+  extractVectorZoningFromOperatorList,
   type PdfOperatorListLike,
   type VectorExtractedPolygon
 } from 'app/lib/pdf_vector_extractor';
@@ -223,6 +228,36 @@ export async function extractCalibratedLegendFromCrop(
   const rawLegend = await adapter.extractLegend(pngDataUrl);
   if (!rawLegend) return null;
 
+  let vectorSwatches: VectorLegendSwatch[] = [];
+  if (pdfPage && typeof pdfPage.getOperatorList === 'function') {
+    try {
+      const unscaledViewport = pdfPage.getViewport({ scale: 1 });
+      const operatorList = await pdfPage.getOperatorList();
+      const rawSwatches = extractVectorLegendSwatchesFromOperatorList(
+        operatorList,
+        unscaledViewport,
+        cropPdfRect
+      );
+      vectorSwatches =
+        excludedRegions.length > 0
+          ? rawSwatches.filter((sw) => {
+              const cxPdf =
+                cropPdfRect.x +
+                ((sw.box[1] + sw.box[3]) / 2000) * cropPdfRect.width;
+              const cyPdf =
+                cropPdfRect.y +
+                ((sw.box[0] + sw.box[2]) / 2000) * cropPdfRect.height;
+              return !isPointInAnyPdfRect(
+                { x: cxPdf, y: cyPdf },
+                excludedRegions
+              );
+            })
+          : rawSwatches;
+    } catch {
+      vectorSwatches = [];
+    }
+  }
+
   const ctx = tempCanvas.getContext('2d');
   if (
     ctx &&
@@ -250,12 +285,29 @@ export async function extractCalibratedLegendFromCrop(
           b: 255,
           a: 255
         });
-        return calibrateLegendSwatches(maskedImage, rawLegend);
+        return calibrateLegendSwatches(maskedImage, rawLegend, {
+          vectorSwatches
+        });
       }
-      return calibrateLegendSwatches(imageData, rawLegend);
+      return calibrateLegendSwatches(imageData, rawLegend, { vectorSwatches });
     } catch {
+      if (vectorSwatches.length > 0) {
+        return calibrateLegendSwatches(
+          { width: 0, height: 0, data: new Uint8ClampedArray(0) },
+          rawLegend,
+          { vectorSwatches }
+        );
+      }
       return rawLegend;
     }
+  }
+
+  if (vectorSwatches.length > 0) {
+    return calibrateLegendSwatches(
+      { width: 0, height: 0, data: new Uint8ClampedArray(0) },
+      rawLegend,
+      { vectorSwatches }
+    );
   }
 
   return rawLegend;
@@ -264,7 +316,7 @@ export async function extractCalibratedLegendFromCrop(
 /**
  * Runs the 3-stage maximum-accuracy zoning extraction pipeline:
  * 1. Solves PDF <-> WGS-84 transform and extracts vector zoning paths when available.
- * 2. Renders an offscreen ~3800px high-DPI PDF page and extracts text-mask boxes.
+ * 2. Renders an offscreen ~3800px high-DPI PDF page when raster analysis is needed.
  * 3. Classifies survey-grade parcels (when Parcel GeoJSON is loaded) or selects
  *    the highest-fidelity vector/raster zoning polygons with holes preserved.
  */
@@ -298,19 +350,21 @@ export async function runZoningExtractionPipeline(
     safeDisplayScale
   );
 
-  // Stage 2A: Attempt exact PDF vector operator list extraction
+  // Stage 2A: Attempt exact PDF vector operator list extraction & raster-layer detection
   let vectorPolygons: VectorExtractedPolygon[] = [];
+  let hasRasterMapLayer = true;
   if (pdfPage && typeof pdfPage.getOperatorList === 'function') {
     onStatus?.('Inspecting PDF vector fill layers...');
     try {
-      vectorPolygons = await extractVectorZoningFromPage(
-        {
-          getViewport: (opts): PipelinePdfViewportLike => {
-            const vp = pdfPage.getViewport(opts) as PipelinePdfViewportLike;
-            return vp;
-          },
-          getOperatorList: () => pdfPage.getOperatorList!()
-        },
+      const unscaledViewport = pdfPage.getViewport({ scale: 1 });
+      const operatorList = await pdfPage.getOperatorList();
+      const vectorCoverage = analyzePdfVectorCoverage(
+        operatorList,
+        unscaledViewport
+      );
+      vectorPolygons = extractVectorZoningFromOperatorList(
+        operatorList,
+        unscaledViewport,
         legend.zones,
         {
           boundaryLineColor: legend.boundary_line,
@@ -319,23 +373,38 @@ export async function runZoningExtractionPipeline(
           excludedRegions
         }
       );
+      // Pure vector PDFs without a large embedded raster map image are vector-authoritative:
+      // parcels outside vector fills are unzoned background rather than noisy raster candidates.
+      hasRasterMapLayer =
+        vectorCoverage.hasLargeRasterMapImage || vectorPolygons.length === 0;
     } catch {
       vectorPolygons = [];
+      hasRasterMapLayer = true;
     }
   }
 
-  // Stage 2B: Render high-DPI offscreen PDF page (~3800 px long edge)
-  onStatus?.('Rendering high-resolution PDF page for spatial analysis...');
-  const highRes = await renderHighResolutionPage(
-    pdfPage,
-    displayCanvas,
-    safeDisplayScale,
-    unscaledDims,
-    excludedRegions
-  );
-
   // Stage 3A: Parcel-driven zonal classification (default when Parcel GeoJSON is loaded)
   if (parcelFile && parcelMode !== 'snap_outlines') {
+    let highResImageData: {
+      width: number;
+      height: number;
+      data: Uint8ClampedArray;
+    } | null = null;
+    let highResScale = safeDisplayScale;
+
+    if (hasRasterMapLayer) {
+      onStatus?.('Rendering high-resolution PDF page for spatial analysis...');
+      const highRes = await renderHighResolutionPage(
+        pdfPage,
+        displayCanvas,
+        safeDisplayScale,
+        unscaledDims,
+        excludedRegions
+      );
+      highResImageData = highRes.imageData;
+      highResScale = highRes.scale;
+    }
+
     const classification = await classifyParcelsFromPdfZoning({
       parcelFile,
       transform,
@@ -344,20 +413,35 @@ export async function runZoningExtractionPipeline(
       legend,
       sourceName,
       vectorPolygons,
-      rasterImage: highRes.imageData,
-      rasterScale: highRes.scale,
+      rasterImage: highResImageData,
+      rasterScale: highResScale,
+      hasRasterMapLayer,
       excludedRegions,
       mode: parcelMode,
       marginMeters: Math.max(snapToleranceMeters, 25),
       onStatus
     });
 
+    const notesParts: string[] = [];
+    if (classification.unzonedParcelCount > 0) {
+      notesParts.push(
+        `${classification.unzonedParcelCount} unzoned/background skipped`
+      );
+    }
+    if (classification.ambiguousParcelCount > 0) {
+      notesParts.push(
+        `${classification.ambiguousParcelCount} split or boundary-ambiguous parcel${classification.ambiguousParcelCount === 1 ? '' : 's'} flagged for review`
+      );
+    }
+    const detailSuffix =
+      notesParts.length > 0 ? ` (${notesParts.join('; ')})` : '';
+
     const reviewNote =
       classification.ambiguousParcelCount > 0
         ? ` (${classification.ambiguousParcelCount} split or boundary-ambiguous parcel${classification.ambiguousParcelCount === 1 ? '' : 's'} flagged for review)`
         : '';
 
-    const parcelStatusMessage = `Scanned ${classification.scannedParcelCount} parcels; ${classification.inBoundsParcelCount} in PDF bounds; classified ${classification.classifiedParcelCount} zoned parcel${classification.classifiedParcelCount === 1 ? '' : 's'}${reviewNote}.`;
+    const parcelStatusMessage = `Scanned ${classification.scannedParcelCount} parcels; ${classification.inBoundsParcelCount} in PDF bounds; classified ${classification.classifiedParcelCount} zoned parcel${classification.classifiedParcelCount === 1 ? '' : 's'}${detailSuffix}.`;
 
     const summaryMessage =
       parcelMode === 'dissolve_parcels'
@@ -370,6 +454,16 @@ export async function runZoningExtractionPipeline(
       parcelStatusMessage
     };
   }
+
+  // Stage 2B: Render high-DPI offscreen PDF page (~3800 px long edge) for PDF-only extraction
+  onStatus?.('Rendering high-resolution PDF page for spatial analysis...');
+  const highRes = await renderHighResolutionPage(
+    pdfPage,
+    displayCanvas,
+    safeDisplayScale,
+    unscaledDims,
+    excludedRegions
+  );
 
   // Stage 3B: PDF-only extraction (or legacy outline-snapping mode)
   onStatus?.('Extracting zoning polygons at full resolution...');

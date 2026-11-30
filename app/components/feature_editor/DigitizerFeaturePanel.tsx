@@ -3,6 +3,7 @@ import { validateFeatureCollection } from 'app/lib/validation_engine';
 import { useAtom } from 'jotai';
 import { useEffect, useMemo, useState } from 'react';
 import { digitizerFeaturesAtom } from 'state/digitizer_features';
+import { selectionAtom } from 'state/jotai';
 import type { DigitizerFeature } from 'types/digitizer';
 
 /**
@@ -10,9 +11,27 @@ import type { DigitizerFeature } from 'types/digitizer';
  */
 export function DigitizerFeaturePanel() {
   const [features, setFeatures] = useAtom(digitizerFeaturesAtom);
+  const [selection, setSelection] = useAtom(selectionAtom);
   const [selectedFeatureId, setSelectedFeatureId] = useState<string | null>(
     null
   );
+
+  // Sync active editor feature whenever the user clicks a feature on the map or list
+  useEffect(() => {
+    if (
+      selection.type === 'single' &&
+      features.some((f) => f.id === selection.id)
+    ) {
+      setSelectedFeatureId(selection.id);
+    } else if (selection.type === 'multi' && selection.ids.length > 0) {
+      const firstSelected = selection.ids.find((id) =>
+        features.some((f) => f.id === id)
+      );
+      if (firstSelected) {
+        setSelectedFeatureId(firstSelected);
+      }
+    }
+  }, [features, selection]);
 
   useEffect(() => {
     if (features.length === 0) {
@@ -53,6 +72,15 @@ export function DigitizerFeaturePanel() {
     }
   }
 
+  function handleSelectFeatureChange(nextId: string | null): void {
+    setSelectedFeatureId(nextId);
+    if (nextId) {
+      setSelection({ type: 'single', id: nextId, parts: [] });
+    } else {
+      setSelection({ type: 'none' });
+    }
+  }
+
   return (
     <section className="h-[320px] border-t border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 overflow-hidden flex flex-col">
       <header className="px-3 py-2 border-b border-gray-200 dark:border-gray-700 flex items-center gap-2">
@@ -73,7 +101,7 @@ export function DigitizerFeaturePanel() {
             id="digitizer-feature-select"
             value={selectedFeatureId ?? ''}
             onChange={(event) =>
-              setSelectedFeatureId(event.target.value || null)
+              handleSelectFeatureChange(event.target.value || null)
             }
             className="text-xs rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 px-2 py-1"
             disabled={features.length === 0}

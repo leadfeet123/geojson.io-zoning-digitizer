@@ -309,4 +309,82 @@ describe('PdfViewer workspace control', () => {
     act(() => root.unmount());
     context.mockRestore();
   });
+
+  it('badges outline-only legend entries and allows adjusting solid-fill swatch colors', async () => {
+    const { extractedLegendAtom } = await import('state/digitizer');
+    const store = createStore();
+    store.set(extractedLegendAtom, {
+      boundary_line: '#000000',
+      zones: [
+        {
+          code: 'RS-2',
+          description: 'Residential Single',
+          color: '#ffd37e',
+          symbol_type: 'fill',
+          calibration_source: 'vector'
+        },
+        {
+          code: 'GAOD',
+          description: 'Grandview Avenue Overlay District',
+          color: '#8500a8',
+          symbol_type: 'outline',
+          calibration_source: 'vector'
+        }
+      ]
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const file = new File(['pdf'], 'gvh.pdf', { type: 'application/pdf' });
+    Object.defineProperty(file, 'arrayBuffer', {
+      value: () => Promise.resolve(new ArrayBuffer(0))
+    });
+    const context = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue({} as CanvasRenderingContext2D);
+
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <PdfViewer file={file} />
+        </Provider>
+      );
+      await Promise.resolve();
+    });
+
+    const workflow = Array.from(container.querySelectorAll('button')).find(
+      (item) => item.textContent?.includes('Legend & shape extraction')
+    );
+    act(() => workflow?.click());
+
+    expect(container.textContent).toContain('RS-2');
+    expect(container.textContent).toContain('GAOD');
+    expect(container.textContent).toContain('outline');
+
+    const colorInput = container.querySelector<HTMLInputElement>(
+      'input[type="color"][aria-label="Color for RS-2"]'
+    );
+    expect(colorInput).not.toBeNull();
+    expect(
+      container.querySelector(
+        'input[type="color"][aria-label="Color for GAOD"]'
+      )
+    ).toBeNull();
+
+    act(() => {
+      const setValue = Object.getOwnPropertyDescriptor(
+        window.HTMLInputElement.prototype,
+        'value'
+      )?.set;
+      setValue?.call(colorInput, '#f0c060');
+      colorInput!.dispatchEvent(new Event('input', { bubbles: true }));
+      colorInput!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    expect(store.get(extractedLegendAtom)?.zones[0].color).toBe('#f0c060');
+
+    act(() => root.unmount());
+    context.mockRestore();
+  });
 });

@@ -4,6 +4,9 @@ import { logAiError } from 'app/lib/ai_logger';
 
 const GEMINI_TIMEOUT_MS = 20_000;
 
+/** Visual symbol style of a legend entry ('fill' = solid area fill, 'outline' = hollow border/overlay, 'line' = linear feature, 'hatch' = patterned fill). */
+export type LegendSymbolType = 'fill' | 'outline' | 'line' | 'hatch';
+
 /** Single zoning entry extracted from a map legend. */
 export interface LegendItem {
   color: string;
@@ -11,6 +14,10 @@ export interface LegendItem {
   description: string;
   /** Optional normalized [ymin, xmin, ymax, xmax] (0-1000) bounding box of the color swatch in the legend image. */
   swatch_box?: [number, number, number, number] | null;
+  /** Optional visual style of the legend swatch; outline/line entries are excluded from solid-fill matching. */
+  symbol_type?: LegendSymbolType | null;
+  /** Optional provenance indicating how `color` was calibrated. */
+  calibration_source?: 'vector' | 'pixel' | 'llm';
 }
 
 /** Structured legend extraction output including zones and parcel boundary line color. */
@@ -80,6 +87,12 @@ export class GeminiOcrAdapter implements OcrAdapter {
                       type: SchemaType.ARRAY,
                       nullable: true,
                       items: { type: SchemaType.NUMBER }
+                    },
+                    symbol_type: {
+                      type: SchemaType.STRING,
+                      nullable: true,
+                      format: 'enum',
+                      enum: ['fill', 'outline', 'line', 'hatch']
                     }
                   },
                   required: ['color', 'code', 'description']
@@ -103,7 +116,7 @@ export class GeminiOcrAdapter implements OcrAdapter {
       };
 
       const prompt =
-        "Analyze this zoning legend. Return a strict JSON object with two keys: 'zones' and 'boundary_line'. The 'zones' key must be an array of objects, where each object contains 'color' (hex code of the zone fill, e.g., #F4A460), 'code' (the short zoning code, e.g., R-1 or C-2), 'description' (the full name of the zone), and 'swatch_box' (normalized [ymin, xmin, ymax, xmax] coordinates from 0 to 1000 tightly bounding ONLY the colored swatch rectangle for that row). Exclude non-zoning symbols such as city limits, roads, streams, or railroads. The 'boundary_line' key must contain the hex color of lines separating parcels/lots, or null if not shown.";
+        "Analyze this zoning legend carefully. Return a strict JSON object with two keys: 'zones' and 'boundary_line'. The 'zones' array must include ONLY zoning district rows (exclude non-zoning items such as municipal/corporate boundaries, neighboring cities or villages, community authority borders, parcel boundaries, street centerlines, pavement, roads, streams, or railroads). For each zoning row return: 'color' (hex code of the colored fill, or border color if outline-only — NEVER #FFFFFF for a hollow box), 'code' (short zoning code such as RS-1, C-2, M-1, PUD, GCMXD), 'description' (full zoning district name), 'swatch_box' (normalized [ymin, xmin, ymax, xmax] coordinates from 0 to 1000 tightly bounding ONLY that row's swatch rectangle, excluding label text), and 'symbol_type' ('fill' for a solid colored rectangle, 'outline' for a hollow colored/dashed border box with a white/blank interior such as an overlay boundary, 'hatch' for patterned/striped fill, or 'line' for a line symbol). The 'boundary_line' key must contain the hex color of parcel/lot boundary lines, or null if not shown.";
 
       const result = await model.generateContent([prompt, imagePart]);
       const response = result.response;

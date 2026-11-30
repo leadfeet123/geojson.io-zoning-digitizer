@@ -19,6 +19,11 @@ import { useAtom } from 'jotai';
 import { nanoid } from 'nanoid';
 import { extractedLegendAtom, pdfExcludedRegionsAtom } from 'state/digitizer';
 import {
+  isSolidFillLegendItem,
+  parseCssOrHexColor,
+  rgbToHex
+} from 'app/lib/color_calibration';
+import {
   canvasCropToPdfRect,
   getExcludedRegionsForPage,
   isRectFullyExcluded
@@ -563,8 +568,14 @@ export function PdfViewer({
 
         setExtractedLegend(legend);
         if (legend.zones.length > 0) {
+          const solidCount = legend.zones.filter(isSolidFillLegendItem).length;
+          const ignoredCount = legend.zones.length - solidCount;
+          const ignoredNote =
+            ignoredCount > 0
+              ? ` (${ignoredCount} outline/non-fill ${ignoredCount === 1 ? 'symbol' : 'symbols'} ignored for fill matching)`
+              : '';
           setLegendCropMessage(
-            `Legend captured & calibrated: found ${legend.zones.length} zone${legend.zones.length === 1 ? '' : 's'}.`
+            `Legend captured & calibrated: found ${solidCount} solid-fill zone${solidCount === 1 ? '' : 's'}${ignoredNote}.`
           );
         } else {
           setLegendCropMessage(
@@ -729,6 +740,27 @@ export function PdfViewer({
       if (!extractedLegend) return;
       const newZones = [...extractedLegend.zones];
       newZones.splice(indexToRemove, 1);
+      setExtractedLegend({ ...extractedLegend, zones: newZones });
+    },
+    [extractedLegend, setExtractedLegend]
+  );
+
+  const updateLegendItemColor = useCallback(
+    (indexToUpdate: number, nextHex: string) => {
+      if (!extractedLegend) return;
+      const parsed = parseCssOrHexColor(nextHex);
+      if (!parsed) return;
+      const normalized = rgbToHex(parsed);
+      const newZones = extractedLegend.zones.map((zone, idx) =>
+        idx === indexToUpdate
+          ? {
+              ...zone,
+              color: normalized,
+              symbol_type: 'fill' as const,
+              calibration_source: 'pixel' as const
+            }
+          : zone
+      );
       setExtractedLegend({ ...extractedLegend, zones: newZones });
     },
     [extractedLegend, setExtractedLegend]
@@ -1121,29 +1153,74 @@ export function PdfViewer({
                     Legend filters
                   </p>
                   <ul className="flex flex-wrap gap-1.5">
-                    {extractedLegend.zones.map((zone, index) => (
-                      <li
-                        key={index}
-                        className="flex items-center gap-1.5 border border-gray-300 bg-gray-50 px-2 py-1 text-xs dark:border-gray-600 dark:bg-gray-800"
-                      >
-                        <span
-                          className="w-2.5 h-2.5 rounded-full border border-gray-400"
-                          style={{ backgroundColor: zone.color }}
-                        />
-                        <span className="font-medium text-gray-700 dark:text-gray-200">
-                          {zone.code || zone.description}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => removeLegendItem(index)}
-                          className="grid w-4 h-4 place-items-center text-gray-500 hover:text-red-600"
-                          aria-label={`Exclude ${zone.code || zone.description} from shape extraction`}
-                          title="Exclude this legend color from shape extraction"
+                    {extractedLegend.zones.map((zone, index) => {
+                      const isSolid = isSolidFillLegendItem(zone);
+                      const parsedColor = parseCssOrHexColor(zone.color);
+                      const normalizedHex = parsedColor
+                        ? rgbToHex(parsedColor)
+                        : '#888888';
+                      const label = zone.code || zone.description;
+                      return (
+                        <li
+                          key={index}
+                          className={
+                            isSolid
+                              ? 'flex items-center gap-1.5 border border-gray-300 bg-gray-50 px-2 py-1 text-xs dark:border-gray-600 dark:bg-gray-800'
+                              : 'flex items-center gap-1.5 border border-dashed border-amber-400 bg-amber-50/60 px-2 py-1 text-xs dark:border-amber-700 dark:bg-amber-950/30'
+                          }
+                          title={
+                            isSolid
+                              ? `${label} (${normalizedHex}${zone.calibration_source ? ` · ${zone.calibration_source}` : ''}) — click swatch to adjust color`
+                              : `${label}: outline-only or non-fill symbol (${normalizedHex}) — ignored during solid-fill color matching`
+                          }
                         >
-                          &times;
-                        </button>
-                      </li>
-                    ))}
+                          {isSolid ? (
+                            <label className="relative inline-flex items-center cursor-pointer">
+                              <span
+                                className="w-3 h-3 rounded-full border border-gray-400 shrink-0"
+                                style={{ backgroundColor: normalizedHex }}
+                                aria-hidden="true"
+                              />
+                              <input
+                                type="color"
+                                value={normalizedHex}
+                                onChange={(event) =>
+                                  updateLegendItemColor(
+                                    index,
+                                    event.currentTarget.value
+                                  )
+                                }
+                                aria-label={`Color for ${label}`}
+                                className="sr-only"
+                              />
+                            </label>
+                          ) : (
+                            <span
+                              className="w-3 h-3 rounded-full border-2 bg-transparent shrink-0"
+                              style={{ borderColor: normalizedHex }}
+                              aria-hidden="true"
+                            />
+                          )}
+                          <span className="font-medium text-gray-700 dark:text-gray-200">
+                            {label}
+                          </span>
+                          {!isSolid && (
+                            <span className="text-[10px] text-amber-800 dark:text-amber-300">
+                              outline
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => removeLegendItem(index)}
+                            className="grid w-4 h-4 place-items-center text-gray-500 hover:text-red-600"
+                            aria-label={`Exclude ${label} from shape extraction`}
+                            title="Exclude this legend entry from shape extraction"
+                          >
+                            &times;
+                          </button>
+                        </li>
+                      );
+                    })}
                   </ul>
                 </div>
               )}

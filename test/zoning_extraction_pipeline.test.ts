@@ -244,4 +244,227 @@ describe('zoning_extraction_pipeline', () => {
       })
     );
   });
+
+  it('calibrates hollow outline overlays and exact solid fill colors directly from PDF vector operators in legend crops', async () => {
+    const displayCanvas = document.createElement('canvas');
+    displayCanvas.width = 612;
+    displayCanvas.height = 792;
+
+    const makeRectBuf = (x: number, y: number, w: number, h: number) =>
+      new Float32Array([
+        PDF_DRAW_OPS.moveTo,
+        x,
+        y,
+        PDF_DRAW_OPS.lineTo,
+        x + w,
+        y,
+        PDF_DRAW_OPS.lineTo,
+        x + w,
+        y + h,
+        PDF_DRAW_OPS.lineTo,
+        x,
+        y + h,
+        PDF_DRAW_OPS.closePath
+      ]);
+
+    // Legend crop in viewport coords: x:[400..600], y:[600..760] -> PDF y:[32..192] (since viewport y = 792 - pdfY)
+    // Solid RS-2 swatch at PDF x:[410..440], y:[140..156] -> viewport y:[636..652] (norm y ~ 225..325, x ~ 50..200)
+    // Hollow GAOD outline swatch at PDF x:[410..440], y:[100..116] -> viewport y:[676..692] (norm y ~ 475..575, x ~ 50..200)
+    const fnArray = [
+      PDF_OPS.setFillRGBColor,
+      PDF_OPS.constructPath,
+      PDF_OPS.setStrokeRGBColor,
+      PDF_OPS.constructPath
+    ];
+    const argsArray: unknown[][] = [
+      ['#ffd37e'],
+      [
+        PDF_OPS.closeEOFillStroke,
+        [makeRectBuf(410, 140, 30, 16)],
+        [410, 140, 440, 156]
+      ],
+      ['#8500a8'],
+      [PDF_OPS.stroke, [makeRectBuf(410, 100, 30, 16)], [410, 100, 440, 116]]
+    ];
+
+    const mockPage: PipelinePdfPageLike = {
+      getViewport: ({ scale }) => ({
+        width: 612 * scale,
+        height: 792 * scale,
+        transform: [scale, 0, 0, -scale, 0, 792 * scale]
+      }),
+      render: () => ({ promise: Promise.resolve() }),
+      getOperatorList: () => Promise.resolve({ fnArray, argsArray })
+    };
+
+    const getCtxSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue({
+        drawImage: vi.fn(),
+        getImageData: () => ({
+          width: 200,
+          height: 160,
+          data: new Uint8ClampedArray(200 * 160 * 4).fill(255)
+        })
+      } as unknown as CanvasRenderingContext2D);
+    const toDataUrlSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'toDataURL')
+      .mockReturnValue('data:image/png;base64,iVBORw0KGgo=');
+
+    const mockAdapter = {
+      extractLegend: vi.fn().mockResolvedValue({
+        boundary_line: '#000000',
+        zones: [
+          {
+            code: 'RS-2',
+            description: 'Residential Single',
+            color: '#ffcc77',
+            swatch_box: [220, 45, 330, 205] as [number, number, number, number]
+          },
+          {
+            code: 'GAOD',
+            description: 'Grandview Avenue Overlay District',
+            color: '#ffffff',
+            swatch_box: [470, 45, 580, 205] as [number, number, number, number]
+          }
+        ]
+      })
+    };
+
+    const calibrated = await extractCalibratedLegendFromCrop({
+      pdfPage: mockPage,
+      displayCanvas,
+      cropBoxPx: { x: 400, y: 600, width: 200, height: 160 },
+      displayScale: 1,
+      adapter: mockAdapter
+    });
+
+    expect(calibrated?.zones[0]).toMatchObject({
+      code: 'RS-2',
+      color: '#ffd37e',
+      symbol_type: 'fill',
+      calibration_source: 'vector'
+    });
+    expect(calibrated?.zones[1]).toMatchObject({
+      code: 'GAOD',
+      color: '#8500a8',
+      symbol_type: 'outline',
+      calibration_source: 'vector'
+    });
+
+    getCtxSpy.mockRestore();
+    toDataUrlSpy.mockRestore();
+  });
+
+  it('skips unzoned background parcels on vector PDFs and reports skipped count in parcelStatusMessage', async () => {
+    const displayCanvas = document.createElement('canvas');
+    displayCanvas.width = 612;
+    displayCanvas.height = 792;
+
+    const makeRectBuf = (x: number, y: number, w: number, h: number) =>
+      new Float32Array([
+        PDF_DRAW_OPS.moveTo,
+        x,
+        y,
+        PDF_DRAW_OPS.lineTo,
+        x + w,
+        y,
+        PDF_DRAW_OPS.lineTo,
+        x + w,
+        y + h,
+        PDF_DRAW_OPS.lineTo,
+        x,
+        y + h,
+        PDF_DRAW_OPS.closePath
+      ]);
+
+    // Single R-1 vector zone at PDF [100..200, 500..600] -> viewport [100..200, 192..292]
+    const mockPage: PipelinePdfPageLike = {
+      getViewport: ({ scale }) => ({
+        width: 612 * scale,
+        height: 792 * scale,
+        transform: [scale, 0, 0, -scale, 0, 792 * scale]
+      }),
+      render: () => ({ promise: Promise.resolve() }),
+      getOperatorList: () =>
+        Promise.resolve({
+          fnArray: [PDF_OPS.setFillRGBColor, PDF_OPS.constructPath],
+          argsArray: [
+            ['#f7eeb5'],
+            [
+              PDF_OPS.fill,
+              [makeRectBuf(100, 500, 100, 100)],
+              [100, 500, 200, 600]
+            ]
+          ]
+        })
+    };
+
+    const makeParcel = (x0: number, y0: number, x1: number, y1: number) => {
+      const p00 = transformPoint(knownTransform, { x: x0, y: y0 });
+      const p10 = transformPoint(knownTransform, { x: x1, y: y0 });
+      const p11 = transformPoint(knownTransform, { x: x1, y: y1 });
+      const p01 = transformPoint(knownTransform, { x: x0, y: y1 });
+      return {
+        type: 'Feature',
+        properties: {},
+        geometry: {
+          type: 'Polygon',
+          coordinates: [
+            [
+              [p00.lon, p00.lat],
+              [p10.lon, p10.lat],
+              [p11.lon, p11.lat],
+              [p01.lon, p01.lat],
+              [p00.lon, p00.lat]
+            ]
+          ]
+        }
+      };
+    };
+
+    const parcelFile = new Blob([
+      JSON.stringify({
+        type: 'FeatureCollection',
+        features: [
+          makeParcel(110, 200, 190, 280), // Zoned R-1
+          makeParcel(320, 200, 400, 280), // Unzoned background mapping
+          makeParcel(420, 200, 500, 280) // Unzoned background mapping
+        ]
+      })
+    ]);
+
+    const result = await runZoningExtractionPipeline({
+      pdfPage: mockPage,
+      displayCanvas,
+      displayScale: 1,
+      legend: {
+        boundary_line: '#000000',
+        zones: [
+          {
+            code: 'R-1',
+            description: 'Residential',
+            color: '#f7eeb5',
+            calibration_source: 'vector'
+          },
+          {
+            code: 'GAOD',
+            description: 'Overlay',
+            color: '#8500a8',
+            symbol_type: 'outline'
+          }
+        ]
+      },
+      confirmedControlPoints: gcps,
+      sourceName: 'zoning_map.pdf',
+      parcelFile,
+      parcelMode: 'classify_parcels'
+    });
+
+    expect(result.features).toHaveLength(1);
+    expect(result.features[0].properties.raw_zoning_label).toBe('R-1');
+    expect(result.parcelStatusMessage).toContain(
+      '2 unzoned/background skipped'
+    );
+  });
 });

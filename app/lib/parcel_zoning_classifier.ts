@@ -4,6 +4,7 @@ import polygonClipping from 'polygon-clipping';
 import polylabel from 'polylabel';
 import {
   createLegendColorLut,
+  isPixelLocallyFlat,
   type LegendColorLut,
   type RgbaImageLike
 } from 'app/lib/color_calibration';
@@ -43,6 +44,12 @@ export interface ParcelZoningClassificationOptions {
   vectorPolygons?: ReadonlyArray<VectorExtractedPolygon>;
   rasterImage?: RgbaImageLike | null;
   rasterScale?: number;
+  /**
+   * Indicates whether the source PDF page contains a raster map image layer.
+   * When false and vector polygons are present, parcels outside vector fills are
+   * treated directly as unzoned background rather than falling back to raster pixels.
+   */
+  hasRasterMapLayer?: boolean;
   excludedRegions?: ReadonlyArray<PdfRect>;
   mode?: 'classify_parcels' | 'dissolve_parcels';
   marginMeters?: number;
@@ -55,6 +62,7 @@ export interface ParcelZoningClassificationResult {
   scannedParcelCount: number;
   inBoundsParcelCount: number;
   classifiedParcelCount: number;
+  unzonedParcelCount: number;
   ambiguousParcelCount: number;
 }
 
@@ -181,7 +189,8 @@ function parseParcelCandidate(feature: unknown): ParsedParcelCandidate {
 /**
  * Streams a local or statewide Parcel GeoJSON file, classifies every parcel
  * intersecting the georeferenced PDF page against vector fills and/or high-DPI
- * CIELAB pixels, and returns survey-grade zoned parcel or dissolved district features.
+ * CIELAB pixels, skips unzoned background mapping parcels, and returns
+ * survey-grade zoned parcel or dissolved district features.
  */
 export async function classifyParcelsFromPdfZoning(
   options: ParcelZoningClassificationOptions
@@ -196,18 +205,24 @@ export async function classifyParcelsFromPdfZoning(
     vectorPolygons = [],
     rasterImage = null,
     rasterScale = 1,
+    hasRasterMapLayer,
     excludedRegions = [],
     mode = 'classify_parcels',
     marginMeters = 25,
     onStatus
   } = options;
 
-  if (legend.zones.length === 0) {
+  const lut = createLegendColorLut(legend.zones, legend.boundary_line, {
+    mode: 'raster'
+  });
+
+  if (legend.zones.length === 0 || lut.matchableZoneCount === 0) {
     return {
       features: [],
       scannedParcelCount: 0,
       inBoundsParcelCount: 0,
       classifiedParcelCount: 0,
+      unzonedParcelCount: 0,
       ambiguousParcelCount: 0
     };
   }
@@ -231,6 +246,7 @@ export async function classifyParcelsFromPdfZoning(
       scannedParcelCount,
       inBoundsParcelCount: 0,
       classifiedParcelCount: 0,
+      unzonedParcelCount: 0,
       ambiguousParcelCount: 0
     };
   }
@@ -239,8 +255,10 @@ export async function classifyParcelsFromPdfZoning(
     `Evaluating zoning across ${candidates.length} parcel${candidates.length === 1 ? '' : 's'} in map area...`
   );
 
-  const lut = createLegendColorLut(legend.zones, legend.boundary_line);
   const indexedVectors = buildVectorSpatialIndex(vectorPolygons);
+  const allowRasterFallback =
+    Boolean(rasterImage && rasterScale > 0) &&
+    (indexedVectors === null || hasRasterMapLayer !== false);
 
   const classifiedRecords: ClassifiedParcelRecord[] = [];
   let inBoundsParcelCount = 0;
@@ -298,7 +316,7 @@ export async function classifyParcelsFromPdfZoning(
           )
         : null;
 
-    if (!decision && rasterImage && rasterScale > 0) {
+    if (!decision && allowRasterFallback && rasterImage && rasterScale > 0) {
       decision = evaluateParcelAgainstRaster(
         evalPdfMultiPoly,
         rasterImage,
@@ -333,6 +351,10 @@ export async function classifyParcelsFromPdfZoning(
     scannedParcelCount,
     inBoundsParcelCount,
     classifiedParcelCount: classifiedRecords.length,
+    unzonedParcelCount: Math.max(
+      0,
+      inBoundsParcelCount - classifiedRecords.length
+    ),
     ambiguousParcelCount
   };
 }
@@ -371,7 +393,8 @@ async function streamParcelsInMapBounds(
 
   const chunkSize = 1024 * 1024;
   for (let offset = 0; offset < file.size; offset += chunkSize) {
-    const chunk = await file.slice(offset, offset + chunkSize).arrayBuffer();
+    const slice = file.slice(offset, offset + chunkSize);
+    const chunk = await readBlobSliceAsArrayBuffer(slice);
     parser.write(new Uint8Array(chunk));
   }
   if (!parser.isEnded) parser.end();
@@ -383,6 +406,25 @@ async function streamParcelsInMapBounds(
   }
 
   return { candidates, scannedParcelCount };
+}
+
+function readBlobSliceAsArrayBuffer(slice: Blob): Promise<ArrayBuffer> {
+  if (typeof slice.arrayBuffer === 'function') {
+    return slice.arrayBuffer();
+  }
+  return new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Failed to read parcel file chunk as ArrayBuffer.'));
+      }
+    };
+    reader.onerror = () =>
+      reject(reader.error ?? new Error('Failed to read parcel file chunk.'));
+    reader.readAsArrayBuffer(slice);
+  });
 }
 
 interface IndexedVectorEntry {
@@ -445,11 +487,14 @@ function evaluateParcelAgainstVectors(
   );
   if (hitIds.length === 0) return null;
 
-  const areaByZone = new Float64Array(legend.zones.length);
+  const clippedByZone = new Map<number, PolyCoords[][]>();
+  const rawAreaByZone = new Float64Array(legend.zones.length);
   const confWeightedByZone = new Float64Array(legend.zones.length);
+  const entriesByZone = new Map<number, IndexedVectorEntry[]>();
 
   for (const id of hitIds) {
     const vec = vectorStore.entries[id];
+    if (vec.zoneIndex < 0 || vec.zoneIndex >= legend.zones.length) continue;
     try {
       const clipped = polygonClipping.intersection(parcelPdfMultiPoly, [
         vec.coords
@@ -457,11 +502,36 @@ function evaluateParcelAgainstVectors(
       if (clipped.length === 0) continue;
       const overlapArea = computeMultiPolyAreaOnly(clipped);
       if (overlapArea > 0) {
-        areaByZone[vec.zoneIndex] += overlapArea;
+        rawAreaByZone[vec.zoneIndex] += overlapArea;
         confWeightedByZone[vec.zoneIndex] += overlapArea * vec.confidence;
+        const list = clippedByZone.get(vec.zoneIndex);
+        if (list) list.push(clipped);
+        else clippedByZone.set(vec.zoneIndex, [clipped]);
+        const vecList = entriesByZone.get(vec.zoneIndex);
+        if (vecList) vecList.push(vec);
+        else entriesByZone.set(vec.zoneIndex, [vec]);
       }
     } catch {
       // Ignore degenerate clipping pairs
+    }
+  }
+
+  if (clippedByZone.size === 0) return null;
+
+  const areaByZone = new Float64Array(legend.zones.length);
+  for (const [z, parts] of clippedByZone.entries()) {
+    if (parts.length === 1) {
+      areaByZone[z] = Math.min(parcelArea, rawAreaByZone[z]);
+    } else {
+      try {
+        const unioned = polygonClipping.union(
+          parts[0],
+          ...parts.slice(1)
+        ) as PolyCoords[];
+        areaByZone[z] = Math.min(parcelArea, computeMultiPolyAreaOnly(unioned));
+      } catch {
+        areaByZone[z] = Math.min(parcelArea, rawAreaByZone[z]);
+      }
     }
   }
 
@@ -485,31 +555,78 @@ function evaluateParcelAgainstVectors(
     }
   }
 
-  if (bestZone < 0 || totalMatched < parcelArea * 0.2) {
+  const effectiveTotalMatched = Math.min(parcelArea, totalMatched);
+  const coverage = parcelArea > 0 ? effectiveTotalMatched / parcelArea : 0;
+
+  // Reject unzoned background parcels whose edge barely grazes a neighboring zone due to minor georef offset
+  if (bestZone < 0 || coverage < 0.25) {
     return null;
   }
 
-  const purity = bestArea / totalMatched;
-  const meanColorConf = confWeightedByZone[bestZone] / bestArea;
-  const coverageFactor = Math.min(1, totalMatched / (parcelArea * 0.6));
+  if (coverage < 0.42) {
+    // Only accept marginal coverage (25%..42%) when the parcel's interior pole lies inside the winning zone
+    const interiorPole = computeParcelInteriorPole(parcelPdfMultiPoly);
+    const winningEntries = entriesByZone.get(bestZone) ?? [];
+    const poleInsideWinner =
+      interiorPole !== null &&
+      winningEntries.some(
+        (entry) =>
+          pointInBbox(interiorPole, entry.bbox) &&
+          pointInPolygonWithHoles(interiorPole, entry.coords)
+      );
+    if (!poleInsideWinner) {
+      return null;
+    }
+  }
+
+  const purity = totalMatched > 0 ? bestArea / totalMatched : 0;
+  const meanColorConf =
+    rawAreaByZone[bestZone] > 0
+      ? confWeightedByZone[bestZone] / rawAreaByZone[bestZone]
+      : 0.7;
+  const coverageFactor = Math.min(1, coverage / 0.7);
 
   let confidence = roundConfidence(
     meanColorConf *
       (0.45 * Math.max(0, 2 * purity - 1) + 0.55 * purity) *
-      Math.max(0.55, coverageFactor)
+      Math.max(0.45, coverageFactor)
   );
 
   let notes: string | undefined;
+  const primaryLabel =
+    legend.zones[bestZone].code || legend.zones[bestZone].description;
+
   if (purity < 0.65 && secondZone >= 0) {
     confidence = Math.min(confidence, 0.44);
-    const primaryLabel =
-      legend.zones[bestZone].code || legend.zones[bestZone].description;
     const secondaryLabel =
       legend.zones[secondZone].code || legend.zones[secondZone].description;
     notes = `Split or boundary-adjacent parcel: ${Math.round(purity * 100)}% ${primaryLabel}, ${Math.round((secondArea / totalMatched) * 100)}% ${secondaryLabel}`;
+  } else if (coverage < 0.55) {
+    confidence = Math.min(confidence, 0.44);
+    notes = `Partially unzoned or boundary-adjacent parcel: ${Math.round(coverage * 100)}% ${primaryLabel}, ${Math.round((1 - coverage) * 100)}% unzoned`;
   }
 
   return { zoneIndex: bestZone, confidence, notes };
+}
+
+interface RasterSampleBuckets {
+  votesByZone: Float64Array;
+  confSumByZone: Float64Array;
+  paperWeight: number;
+  unmatchedColorWeight: number;
+  matchedSampleCount: number;
+  totalSampleCount: number;
+}
+
+function createRasterSampleBuckets(zoneCount: number): RasterSampleBuckets {
+  return {
+    votesByZone: new Float64Array(zoneCount),
+    confSumByZone: new Float64Array(zoneCount),
+    paperWeight: 0,
+    unmatchedColorWeight: 0,
+    matchedSampleCount: 0,
+    totalSampleCount: 0
+  };
 }
 
 function evaluateParcelAgainstRaster(
@@ -519,10 +636,27 @@ function evaluateParcelAgainstRaster(
   lut: LegendColorLut,
   legend: LegendResult
 ): { zoneIndex: number; confidence: number; notes?: string } | null {
-  const votesByZone = new Float64Array(legend.zones.length);
-  const confSumByZone = new Float64Array(legend.zones.length);
-  let nonInkInteriorWeight = 0;
-  let matchedSampleCount = 0;
+  const flatBuckets = createRasterSampleBuckets(legend.zones.length);
+  const rawBuckets = createRasterSampleBuckets(legend.zones.length);
+
+  const recordSample = (
+    buckets: RasterSampleBuckets,
+    zoneIndex: number,
+    confidence: number,
+    isPaper: boolean,
+    weight: number
+  ) => {
+    buckets.totalSampleCount++;
+    if (zoneIndex >= 0) {
+      buckets.votesByZone[zoneIndex] += weight;
+      buckets.confSumByZone[zoneIndex] += weight * confidence;
+      buckets.matchedSampleCount++;
+    } else if (isPaper) {
+      buckets.paperWeight += weight;
+    } else {
+      buckets.unmatchedColorWeight += weight;
+    }
+  };
 
   const sampleAtPixel = (px: number, py: number, edgeDistancePx: number) => {
     const ix = Math.round(px);
@@ -546,12 +680,23 @@ function evaluateParcelAgainstRaster(
     if (classified.isDarkInk) return;
 
     const weight = edgeDistancePx >= 2.0 ? 1.0 : 0.3;
-    nonInkInteriorWeight += weight;
+    recordSample(
+      rawBuckets,
+      classified.zoneIndex,
+      classified.confidence,
+      classified.isPaper,
+      weight
+    );
 
-    if (classified.zoneIndex >= 0) {
-      votesByZone[classified.zoneIndex] += weight;
-      confSumByZone[classified.zoneIndex] += weight * classified.confidence;
-      matchedSampleCount++;
+    // Reject anti-aliased border & text-halo pixels from primary flat-interior buckets
+    if (isPixelLocallyFlat(rasterImage, ix, iy, 22)) {
+      recordSample(
+        flatBuckets,
+        classified.zoneIndex,
+        classified.confidence,
+        classified.isPaper,
+        weight
+      );
     }
   };
 
@@ -618,14 +763,17 @@ function evaluateParcelAgainstRaster(
     }
   }
 
+  const usedFlat = flatBuckets.totalSampleCount > 0;
+  const active = usedFlat ? flatBuckets : rawBuckets;
+
   let totalMatchedWeight = 0;
   let bestZone = -1;
   let bestWeight = 0;
   let secondZone = -1;
   let secondWeight = 0;
 
-  for (let z = 0; z < votesByZone.length; z++) {
-    const w = votesByZone[z];
+  for (let z = 0; z < active.votesByZone.length; z++) {
+    const w = active.votesByZone[z];
     totalMatchedWeight += w;
     if (w > bestWeight) {
       secondWeight = bestWeight;
@@ -638,36 +786,95 @@ function evaluateParcelAgainstRaster(
     }
   }
 
+  const totalInteriorWeight =
+    totalMatchedWeight + active.paperWeight + active.unmatchedColorWeight;
+  const coverage =
+    totalInteriorWeight > 0 ? totalMatchedWeight / totalInteriorWeight : 0;
+
+  // Reject unzoned white background parcels and non-zoning colored areas (e.g., adjacent cities)
   if (
     bestZone < 0 ||
-    matchedSampleCount === 0 ||
-    nonInkInteriorWeight <= 0 ||
-    totalMatchedWeight / nonInkInteriorWeight < 0.18
+    active.matchedSampleCount === 0 ||
+    totalInteriorWeight <= 0 ||
+    coverage < 0.42 ||
+    bestWeight <= active.paperWeight ||
+    bestWeight <= active.unmatchedColorWeight ||
+    (active.totalSampleCount >= 4 && active.matchedSampleCount < 2)
   ) {
     return null;
   }
 
   const purity = bestWeight / totalMatchedWeight;
-  const meanColorConf = confSumByZone[bestZone] / bestWeight;
-  const sampleSupport = Math.min(1, matchedSampleCount / 3);
+  const meanColorConf = active.confSumByZone[bestZone] / bestWeight;
+  const sampleSupport = Math.min(1, active.matchedSampleCount / 3);
+  const coverageFactor = Math.min(1, coverage / 0.72);
 
   let confidence = roundConfidence(
     meanColorConf *
       (0.45 * Math.max(0, 2 * purity - 1) + 0.55 * purity) *
-      Math.max(0.55, sampleSupport)
+      Math.max(0.5, sampleSupport) *
+      Math.max(0.45, coverageFactor)
   );
 
   let notes: string | undefined;
-  if (purity < 0.65 && secondZone >= 0) {
+  const primaryLabel =
+    legend.zones[bestZone].code || legend.zones[bestZone].description;
+
+  if (!usedFlat) {
     confidence = Math.min(confidence, 0.44);
-    const primaryLabel =
-      legend.zones[bestZone].code || legend.zones[bestZone].description;
+    notes = `Narrow parcel sampled near edges (${primaryLabel}); verify against PDF`;
+  } else if (purity < 0.65 && secondZone >= 0) {
+    confidence = Math.min(confidence, 0.44);
     const secondaryLabel =
       legend.zones[secondZone].code || legend.zones[secondZone].description;
     notes = `Split or boundary-adjacent parcel: ${Math.round(purity * 100)}% ${primaryLabel}, ${Math.round((secondWeight / totalMatchedWeight) * 100)}% ${secondaryLabel}`;
+  } else if (coverage < 0.58) {
+    confidence = Math.min(confidence, 0.44);
+    notes = `Partially unzoned or boundary-adjacent parcel: ${Math.round(coverage * 100)}% ${primaryLabel}, ${Math.round((1 - coverage) * 100)}% unzoned`;
   }
 
   return { zoneIndex: bestZone, confidence, notes };
+}
+
+function computeParcelInteriorPole(multi: PolyCoords[]): Pair | null {
+  let largestPoly: PolyCoords | null = null;
+  let largestArea = 0;
+
+  for (const poly of multi) {
+    if (poly.length === 0 || poly[0].length < 4) continue;
+    let area = Math.abs(signedRingArea(poly[0]));
+    for (let h = 1; h < poly.length; h++) {
+      area -= Math.abs(signedRingArea(poly[h]));
+    }
+    if (area > largestArea) {
+      largestArea = area;
+      largestPoly = poly;
+    }
+  }
+
+  if (!largestPoly) return null;
+  try {
+    const pole = polylabel(largestPoly, 0.5);
+    if (
+      Array.isArray(pole) &&
+      Number.isFinite(pole[0]) &&
+      Number.isFinite(pole[1])
+    ) {
+      return [pole[0], pole[1]];
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function pointInBbox(
+  pt: Pair,
+  bbox: [number, number, number, number]
+): boolean {
+  return (
+    pt[0] >= bbox[0] && pt[0] <= bbox[2] && pt[1] >= bbox[1] && pt[1] <= bbox[3]
+  );
 }
 
 function buildIndividualParcelFeatures(

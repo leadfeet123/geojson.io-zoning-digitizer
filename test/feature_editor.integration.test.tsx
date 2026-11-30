@@ -218,4 +218,66 @@ describe('FeatureEditor integration', () => {
       root.unmount();
     });
   });
+
+  it('syncs DigitizerFeaturePanel active feature with map selectionAtom', async () => {
+    const { DigitizerFeaturePanel } =
+      await import('app/components/feature_editor/DigitizerFeaturePanel');
+    const { createStore, Provider } = await import('jotai');
+    const { digitizerFeaturesAtom } = await import('state/digitizer_features');
+    const { selectionAtom } = await import('state/jotai');
+
+    const store = createStore();
+    const f1 = makeFeature({
+      id: 'parcel-1',
+      properties: {
+        planning_class: 'Residential Single',
+        raw_zoning_label: 'RS-2',
+        confidence: 0.95,
+        source_type: 'digitized',
+        source_name: 'gvh.pdf',
+        human_confirmed: false
+      }
+    });
+    const f2 = makeFeature({
+      id: 'parcel-2',
+      properties: {
+        planning_class: 'Neighborhood Commercial',
+        raw_zoning_label: 'C-2',
+        confidence: 0.92,
+        source_type: 'digitized',
+        source_name: 'gvh.pdf',
+        human_confirmed: false
+      }
+    });
+    store.set(digitizerFeaturesAtom, [f1, f2]);
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <DigitizerFeaturePanel />
+        </Provider>
+      );
+    });
+
+    const select = container.querySelector<HTMLSelectElement>(
+      '#digitizer-feature-select'
+    );
+    expect(select?.value).toBe('parcel-1');
+
+    // Selecting parcel-2 on the map updates DigitizerFeaturePanel immediately
+    await act(async () => {
+      store.set(selectionAtom, { type: 'single', id: 'parcel-2', parts: [] });
+    });
+
+    expect(select?.value).toBe('parcel-2');
+    expect(container.textContent).toContain('ID: parcel-2');
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });

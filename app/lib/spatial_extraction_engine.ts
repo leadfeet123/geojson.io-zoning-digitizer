@@ -2,7 +2,11 @@ import turfBbox from '@turf/bbox';
 import { polygon, type Position } from '@turf/helpers';
 import turfKinks from '@turf/kinks';
 import unkinkPolygon from '@turf/unkink-polygon';
-import { createLegendColorLut } from 'app/lib/color_calibration';
+import {
+  createLegendColorLut,
+  isPixelLocallyFlat,
+  isSolidFillLegendItem
+} from 'app/lib/color_calibration';
 import { defaultPolygonValidationAdapter } from './ai_polygon_validation_adapter';
 import type { LegendItem } from './ocr_adapter';
 
@@ -431,11 +435,10 @@ export class OpenCvExtractionEngine implements SpatialExtractionEngine {
     const zoneConfCounts = new Uint32Array(legend.length);
 
     if (useLabLut && imageData) {
-      const lut = createLegendColorLut(
-        legend,
-        options.boundaryLineColor,
-        options.maxDeltaE ?? 21
-      );
+      const lut = createLegendColorLut(legend, options.boundaryLineColor, {
+        mode: 'raster',
+        maxDeltaE: options.maxDeltaE
+      });
       const totalPixels = imageData.width * imageData.height;
       zoneIndexBuffer = new Int16Array(totalPixels).fill(-1);
       const rawData = imageData.data;
@@ -462,6 +465,7 @@ export class OpenCvExtractionEngine implements SpatialExtractionEngine {
         }
       }
 
+      const imgWidth = imageData.width;
       for (let p = 0; p < totalPixels; p++) {
         if (excludedMaskBytes && excludedMaskBytes[p] !== 0) continue;
         const off = p * 4;
@@ -472,6 +476,11 @@ export class OpenCvExtractionEngine implements SpatialExtractionEngine {
           rawData[off + 2]
         );
         if (classified.zoneIndex >= 0) {
+          if (classified.isNeutralZone) {
+            const py = Math.floor(p / imgWidth);
+            const px = p - py * imgWidth;
+            if (!isPixelLocallyFlat(imageData, px, py, 20)) continue;
+          }
           zoneIndexBuffer[p] = classified.zoneIndex;
           zoneConfSums[classified.zoneIndex] += classified.confidence;
           zoneConfCounts[classified.zoneIndex]++;
@@ -530,6 +539,9 @@ export class OpenCvExtractionEngine implements SpatialExtractionEngine {
 
     for (let z = 0; z < legend.length; z++) {
       const item = legend[z];
+      if (!isSolidFillLegendItem(item)) {
+        continue;
+      }
       let mask: any = null;
 
       if (useLabLut && imageData && zoneIndexBuffer) {

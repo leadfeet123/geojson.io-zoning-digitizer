@@ -114,8 +114,212 @@ describe('color_calibration', () => {
     expect(inkCheck.isDarkInk).toBe(true);
     expect(inkCheck.zoneIndex).toBe(-1);
 
-    // Pure white paper background returns -1
+    // Pure white paper background returns -1 and isPaper = true
     const paperCheck = lut.classifyPixel(255, 255, 255);
     expect(paperCheck.zoneIndex).toBe(-1);
+    expect(paperCheck.isPaper).toBe(true);
+  });
+
+  it('detects hollow outline-only overlay swatches instead of calibrating them to white paper', () => {
+    const width = 100;
+    const height = 100;
+    const data = new Uint8ClampedArray(width * height * 4).fill(255); // white paper
+
+    // Draw a hollow purple (#8500a8) outline swatch at y:[10..30], x:[10..50] with 2px border and white interior (like GAOD)
+    for (let y = 10; y < 30; y++) {
+      for (let x = 10; x < 50; x++) {
+        const isBorder = y < 12 || y >= 28 || x < 12 || x >= 48;
+        if (!isBorder) continue;
+        const idx = (y * width + x) * 4;
+        data[idx] = 0x85;
+        data[idx + 1] = 0x00;
+        data[idx + 2] = 0xa8;
+        data[idx + 3] = 255;
+      }
+    }
+
+    // Draw a solid RS-2 orange (#ffd37e) swatch at y:[50..70], x:[10..50]
+    for (let y = 50; y < 70; y++) {
+      for (let x = 10; x < 50; x++) {
+        const idx = (y * width + x) * 4;
+        data[idx] = 0xff;
+        data[idx + 1] = 0xd3;
+        data[idx + 2] = 0x7e;
+        data[idx + 3] = 255;
+      }
+    }
+
+    const calibrated = calibrateLegendSwatches(
+      { width, height, data },
+      {
+        boundary_line: '#000000',
+        zones: [
+          {
+            code: 'GAOD',
+            description: 'Grandview Avenue Overlay District',
+            color: '#ffffff',
+            swatch_box: [100, 100, 300, 500]
+          },
+          {
+            code: 'RS-2',
+            description: 'Residential Single',
+            color: '#ffcc77',
+            swatch_box: [500, 100, 700, 500]
+          }
+        ]
+      }
+    );
+
+    expect(calibrated.zones[0].symbol_type).toBe('outline');
+    expect(calibrated.zones[0].color).toBe('#8500a8');
+    expect(calibrated.zones[1].symbol_type).toBe('fill');
+    expect(calibrated.zones[1].color).toBe('#ffd37e');
+
+    // Even if a white or outline-only zone is passed into createLegendColorLut, white paper must NEVER match
+    const lut = createLegendColorLut(
+      [
+        calibrated.zones[0],
+        calibrated.zones[1],
+        { code: 'BAD_WHITE', description: 'Accidental White', color: '#ffffff' }
+      ],
+      '#000000'
+    );
+    expect(lut.matchableZoneCount).toBe(1);
+    expect(lut.classifyPixel(255, 255, 255).zoneIndex).toBe(-1);
+    expect(lut.classifyPixel(255, 255, 255).isPaper).toBe(true);
+    expect(lut.classifyPixel(0xff, 0xd3, 0x7e).zoneIndex).toBe(1);
+  });
+
+  it('rejects shifted swatch_box colors that disagree with LLM hue and recovers the true swatch via patch discovery', () => {
+    const width = 100;
+    const height = 100;
+    const data = new Uint8ClampedArray(width * height * 4).fill(255);
+
+    // Row 1 (y:10..30): pink C-1 (#ffbebe)
+    for (let y = 10; y < 30; y++) {
+      for (let x = 10; x < 40; x++) {
+        const idx = (y * width + x) * 4;
+        data[idx] = 0xff;
+        data[idx + 1] = 0xbe;
+        data[idx + 2] = 0xbe;
+        data[idx + 3] = 255;
+      }
+    }
+    // Row 2 (y:40..60): light blue C-2 (#bee8ff)
+    for (let y = 40; y < 60; y++) {
+      for (let x = 10; x < 40; x++) {
+        const idx = (y * width + x) * 4;
+        data[idx] = 0xbe;
+        data[idx + 1] = 0xe8;
+        data[idx + 2] = 0xff;
+        data[idx + 3] = 255;
+      }
+    }
+
+    const calibrated = calibrateLegendSwatches(
+      { width, height, data },
+      {
+        boundary_line: '#000000',
+        zones: [
+          {
+            code: 'C-1',
+            description: 'Limited Commercial',
+            color: '#ffcccc',
+            // Shifted swatch_box accidentally pointing at Row 2 (blue) instead of Row 1 (pink)!
+            swatch_box: [400, 100, 600, 400]
+          },
+          {
+            code: 'C-2',
+            description: 'Neighborhood Commercial',
+            color: '#c0e8ff',
+            swatch_box: [400, 100, 600, 400]
+          }
+        ]
+      }
+    );
+
+    expect(calibrated.zones[0].color).toBe('#ffbebe');
+    expect(calibrated.zones[1].color).toBe('#bee8ff');
+  });
+
+  it('prevents anti-aliased background grays, table headers, and adjacent non-zoning cities from matching legend zones', () => {
+    const gvhZones = [
+      {
+        code: 'C-1',
+        description: 'Limited Commercial',
+        color: '#ffbebe',
+        calibration_source: 'vector' as const
+      },
+      {
+        code: 'C-2',
+        description: 'Neighborhood Commercial',
+        color: '#bee8ff',
+        calibration_source: 'vector' as const
+      },
+      {
+        code: 'M-1',
+        description: 'Light Industrial',
+        color: '#e600a9',
+        calibration_source: 'vector' as const
+      },
+      {
+        code: 'P',
+        description: 'Parkland',
+        color: '#4ce600',
+        calibration_source: 'vector' as const
+      },
+      {
+        code: 'PCD',
+        description: 'Planned Community District',
+        color: '#cccccc',
+        calibration_source: 'vector' as const
+      },
+      {
+        code: 'RPU',
+        description: 'Residential Planned Unit Development',
+        color: '#9c9c9c',
+        calibration_source: 'vector' as const
+      },
+      {
+        code: 'RS-1',
+        description: 'Residential Single',
+        color: '#ffffbe',
+        calibration_source: 'vector' as const
+      },
+      {
+        code: 'RS-2',
+        description: 'Residential Single',
+        color: '#ffd37e',
+        calibration_source: 'vector' as const
+      }
+    ];
+
+    const rasterLut = createLegendColorLut(gvhZones, '#000000', {
+      mode: 'raster'
+    });
+    // Near-white anti-aliased gray (#f4f4f4) & light AA gray (#e8e8e8) must NOT match PCD
+    expect(rasterLut.classifyPixel(244, 244, 244).zoneIndex).toBe(-1);
+    expect(rasterLut.classifyPixel(232, 232, 232).zoneIndex).toBe(-1);
+    // Dark gray stroke (#6e6e6e) must NOT match RPU
+    expect(rasterLut.classifyPixel(0x6e, 0x6e, 0x6e).zoneIndex).toBe(-1);
+    // Adjacent municipality Marble Cliff teal (#7bf4c7) must NOT match Parkland (P)
+    expect(rasterLut.classifyPixel(0x7b, 0xf4, 0xc7).zoneIndex).toBe(-1);
+    // Uncaptured bright yellow GCMXD (#fefe02) must NOT match RS-1 (#ffffbe)
+    expect(rasterLut.classifyPixel(0xfe, 0xfe, 0x02).zoneIndex).toBe(-1);
+    // Hollow GAOD purple stroke (#8500a8) must NOT match M-1 (#e600a9)
+    expect(rasterLut.classifyPixel(0x85, 0x00, 0xa8).zoneIndex).toBe(-1);
+    // Real PCD & RPU & RS-1 fills match cleanly
+    expect(rasterLut.classifyPixel(0xcc, 0xcc, 0xcc).zoneIndex).toBe(4);
+    expect(rasterLut.classifyPixel(0x9c, 0x9c, 0x9c).zoneIndex).toBe(5);
+    expect(rasterLut.classifyPixel(0xff, 0xff, 0xbe).zoneIndex).toBe(6);
+
+    // In vector mode with vector-calibrated swatches, #c0c0c0 table header must NOT match PCD (#cccccc)
+    const vectorLut = createLegendColorLut(gvhZones, '#000000', {
+      mode: 'vector'
+    });
+    expect(vectorLut.classifyExact({ r: 0xc0, g: 0xc0, b: 0xc0 })).toBeNull();
+    expect(
+      vectorLut.classifyExact({ r: 0xcc, g: 0xcc, b: 0xcc })?.zoneIndex
+    ).toBe(4);
   });
 });
