@@ -7,6 +7,9 @@ const GEMINI_TIMEOUT_MS = 20_000;
 /** Visual symbol style of a legend entry ('fill' = solid area fill, 'outline' = hollow border/overlay, 'line' = linear feature, 'hatch' = patterned fill). */
 export type LegendSymbolType = 'fill' | 'outline' | 'line' | 'hatch';
 
+/** Geometry source used for a legend zone when a parcel dataset is loaded. */
+export type ZoneGeometrySource = 'parcel' | 'pdf_outline';
+
 /** Single zoning entry extracted from a map legend. */
 export interface LegendItem {
   color: string;
@@ -18,6 +21,11 @@ export interface LegendItem {
   symbol_type?: LegendSymbolType | null;
   /** Optional provenance indicating how `color` was calibrated. */
   calibration_source?: 'vector' | 'pixel' | 'llm';
+  /**
+   * Optional per-zone geometry source override ('parcel' vs 'pdf_outline').
+   * When omitted, high-density / apartment zones default to 'pdf_outline'.
+   */
+  geometry_source?: ZoneGeometrySource;
 }
 
 /** Structured legend extraction output including zones and parcel boundary line color. */

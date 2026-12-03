@@ -467,4 +467,307 @@ describe('zoning_extraction_pipeline', () => {
       '2 unzoned/background skipped'
     );
   });
+
+  it('defaults high-density legend zones to pdf_outline and combines Option 3 + Option 2 in runZoningExtractionPipeline', async () => {
+    const displayCanvas = document.createElement('canvas');
+    displayCanvas.width = 612;
+    displayCanvas.height = 792;
+
+    const getCtxSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue({
+        drawImage: vi.fn(),
+        getImageData: () => ({
+          width: 80,
+          height: 80,
+          data: new Uint8ClampedArray(80 * 80 * 4).fill(255)
+        })
+      } as unknown as CanvasRenderingContext2D);
+    const toDataUrlSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'toDataURL')
+      .mockReturnValue('data:image/png;base64,iVBORw0KGgo=');
+
+    const legend = await extractCalibratedLegendFromCrop({
+      displayCanvas,
+      cropBoxPx: { x: 20, y: 20, width: 80, height: 80 },
+      displayScale: 1,
+      adapter: {
+        extractLegend: vi.fn().mockResolvedValue({
+          boundary_line: '#000000',
+          zones: [
+            {
+              code: 'RS-2',
+              description: 'Residential Single',
+              color: '#ffd37e'
+            },
+            {
+              code: 'RA',
+              description: 'Residential Apartment',
+              color: '#a87000'
+            },
+            {
+              code: 'M-1',
+              description: 'Light Industrial',
+              color: '#e600a9'
+            }
+          ]
+        })
+      }
+    });
+
+    getCtxSpy.mockRestore();
+    toDataUrlSpy.mockRestore();
+
+    expect(legend?.zones[0].geometry_source).toBe('parcel');
+    expect(legend?.zones[1].geometry_source).toBe('pdf_outline');
+    expect(legend?.zones[2].geometry_source).toBe('parcel');
+
+    const makeRectBuf = (x: number, y: number, w: number, h: number) =>
+      new Float32Array([
+        PDF_DRAW_OPS.moveTo,
+        x,
+        y,
+        PDF_DRAW_OPS.lineTo,
+        x + w,
+        y,
+        PDF_DRAW_OPS.lineTo,
+        x + w,
+        y + h,
+        PDF_DRAW_OPS.lineTo,
+        x,
+        y + h,
+        PDF_DRAW_OPS.closePath
+      ]);
+
+    // Viewport y = 792 - pdfY:
+    // RS-2: PDF y:[592..692] -> vp y:[100..200], x:[50..150]
+    // RA:   PDF y:[442..542] -> vp y:[250..350], x:[50..150]
+    // M-1:  PDF y:[442..642] -> vp y:[150..350], x:[200..400]
+    const mockPage: PipelinePdfPageLike = {
+      getViewport: ({ scale }) => ({
+        width: 612 * scale,
+        height: 792 * scale,
+        transform: [scale, 0, 0, -scale, 0, 792 * scale]
+      }),
+      render: () => ({ promise: Promise.resolve() }),
+      getOperatorList: () =>
+        Promise.resolve({
+          fnArray: [
+            PDF_OPS.setFillRGBColor,
+            PDF_OPS.constructPath,
+            PDF_OPS.setFillRGBColor,
+            PDF_OPS.constructPath,
+            PDF_OPS.setFillRGBColor,
+            PDF_OPS.constructPath
+          ],
+          argsArray: [
+            ['#ffd37e'],
+            [
+              PDF_OPS.fill,
+              [makeRectBuf(50, 592, 100, 100)],
+              [50, 592, 150, 692]
+            ],
+            ['#a87000'],
+            [
+              PDF_OPS.fill,
+              [makeRectBuf(50, 442, 100, 100)],
+              [50, 442, 150, 542]
+            ],
+            ['#e600a9'],
+            [
+              PDF_OPS.fill,
+              [makeRectBuf(200, 442, 200, 200)],
+              [200, 442, 400, 642]
+            ]
+          ]
+        })
+    };
+
+    const makeParcel = (x0: number, y0: number, x1: number, y1: number) => {
+      const p00 = transformPoint(knownTransform, { x: x0, y: y0 });
+      const p10 = transformPoint(knownTransform, { x: x1, y: y0 });
+      const p11 = transformPoint(knownTransform, { x: x1, y: y1 });
+      const p01 = transformPoint(knownTransform, { x: x0, y: y1 });
+      return {
+        type: 'Feature',
+        properties: {},
+        geometry: {
+          type: 'Polygon',
+          coordinates: [
+            [
+              [p00.lon, p00.lat],
+              [p10.lon, p10.lat],
+              [p11.lon, p11.lat],
+              [p01.lon, p01.lat],
+              [p00.lon, p00.lat]
+            ]
+          ]
+        }
+      };
+    };
+
+    const parcelFile = new Blob([
+      JSON.stringify({
+        type: 'FeatureCollection',
+        features: [
+          makeParcel(50, 100, 100, 200), // Normal RS-2
+          makeParcel(100, 100, 150, 200), // Normal RS-2
+          // 3 stacked condo footprints inside RA
+          makeParcel(80, 280, 120, 320),
+          makeParcel(80, 280, 120, 320),
+          makeParcel(80, 280, 120, 320),
+          // 1 normal M-1 industrial lot on left half + 3 stacked condo footprints on right half
+          makeParcel(200, 150, 300, 350),
+          makeParcel(330, 220, 370, 280),
+          makeParcel(330, 220, 370, 280),
+          makeParcel(330, 220, 370, 280)
+        ]
+      })
+    ]);
+
+    const result = await runZoningExtractionPipeline({
+      pdfPage: mockPage,
+      displayCanvas,
+      displayScale: 1,
+      legend: legend!,
+      confirmedControlPoints: gcps,
+      sourceName: 'gvh_hybrid.pdf',
+      parcelFile,
+      parcelMode: 'classify_parcels'
+    });
+
+    // 2 normal RS-2 + 1 normal M-1 + 1 M-1 post-pass fallback + 1 RA PDF outline = 5 features
+    expect(result.features).toHaveLength(5);
+    expect(result.parcelStatusMessage).toContain('1 PDF outline used');
+    expect(result.parcelStatusMessage).toContain('1 post-pass PDF fallback');
+    expect(result.summaryMessage).toContain('1 PDF outline for high-density');
+    expect(result.summaryMessage).toContain(
+      '1 post-pass high-density fallback'
+    );
+  });
+
+  it('skips parcel boundary snapping in snap_outlines mode for zones configured as pdf_outline', async () => {
+    const displayCanvas = document.createElement('canvas');
+    displayCanvas.width = 612;
+    displayCanvas.height = 792;
+
+    const makeRectBuf = (x: number, y: number, w: number, h: number) =>
+      new Float32Array([
+        PDF_DRAW_OPS.moveTo,
+        x,
+        y,
+        PDF_DRAW_OPS.lineTo,
+        x + w,
+        y,
+        PDF_DRAW_OPS.lineTo,
+        x + w,
+        y + h,
+        PDF_DRAW_OPS.lineTo,
+        x,
+        y + h,
+        PDF_DRAW_OPS.closePath
+      ]);
+
+    // RA zone at PDF [100..200, 500..600] -> viewport [100..200, 192..292]
+    const mockPage: PipelinePdfPageLike = {
+      getViewport: ({ scale }) => ({
+        width: 612 * scale,
+        height: 792 * scale,
+        transform: [scale, 0, 0, -scale, 0, 792 * scale]
+      }),
+      render: () => ({ promise: Promise.resolve() }),
+      getOperatorList: () =>
+        Promise.resolve({
+          fnArray: [PDF_OPS.setFillRGBColor, PDF_OPS.constructPath],
+          argsArray: [
+            ['#a87000'],
+            [
+              PDF_OPS.fill,
+              [makeRectBuf(100, 500, 100, 100)],
+              [100, 500, 200, 600]
+            ]
+          ]
+        })
+    };
+
+    // Slightly offset parcel right along the RA boundary (would normally snap vertices!)
+    const p00 = transformPoint(knownTransform, { x: 100.2, y: 192.2 });
+    const p10 = transformPoint(knownTransform, { x: 200.2, y: 192.2 });
+    const p11 = transformPoint(knownTransform, { x: 200.2, y: 292.2 });
+    const p01 = transformPoint(knownTransform, { x: 100.2, y: 292.2 });
+    const parcelJson = JSON.stringify({
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          properties: {},
+          geometry: {
+            type: 'Polygon',
+            coordinates: [
+              [
+                [p00.lon, p00.lat],
+                [p10.lon, p10.lat],
+                [p11.lon, p11.lat],
+                [p01.lon, p01.lat],
+                [p00.lon, p00.lat]
+              ]
+            ]
+          }
+        }
+      ]
+    });
+    const parcelBytes = new TextEncoder().encode(parcelJson);
+    const parcelFile = {
+      size: parcelBytes.byteLength,
+      slice: (start?: number, end?: number) => {
+        const sliced = parcelBytes.slice(start, end);
+        return {
+          arrayBuffer: () =>
+            Promise.resolve(
+              sliced.buffer.slice(
+                sliced.byteOffset,
+                sliced.byteOffset + sliced.byteLength
+              )
+            )
+        };
+      }
+    } as unknown as Blob;
+
+    const result = await runZoningExtractionPipeline({
+      pdfPage: mockPage,
+      displayCanvas,
+      displayScale: 1,
+      legend: {
+        boundary_line: '#000000',
+        zones: [
+          {
+            code: 'RA',
+            description: 'Residential Apartment',
+            color: '#a87000',
+            calibration_source: 'vector'
+          }
+        ]
+      },
+      confirmedControlPoints: gcps,
+      sourceName: 'snap_bypass.pdf',
+      parcelFile,
+      parcelMode: 'snap_outlines',
+      snapToleranceMeters: 10,
+      extractionEngine: { extractShapes: vi.fn().mockResolvedValue([]) }
+    });
+
+    expect(result.features).toHaveLength(1);
+    expect(result.summaryMessage).toContain('bypassed via PDF-outline zone');
+    // Verify exact PDF coordinates were kept without snapping to the +0.2 offset parcel
+    const coords = (result.features[0].geometry as GeoJSON.Polygon)
+      .coordinates[0];
+    const expectedCorner = transformPoint(knownTransform, { x: 100, y: 192 });
+    expect(
+      coords.some(
+        ([lon, lat]) =>
+          Math.abs(lon - expectedCorner.lon) < 1e-9 &&
+          Math.abs(lat - expectedCorner.lat) < 1e-9
+      )
+    ).toBe(true);
+  });
 });

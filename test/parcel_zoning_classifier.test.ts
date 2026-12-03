@@ -1,6 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { classifyParcelsFromPdfZoning } from 'app/lib/parcel_zoning_classifier';
+import { extractVectorZoningFromOperatorList } from 'app/lib/pdf_vector_extractor';
 import { transformPoint, type AffineTransform } from 'app/lib/transform_engine';
 import { validateFeatureCollection } from 'app/lib/validation_engine';
+import polylabel from 'polylabel';
 import { describe, expect, it } from 'vitest';
 
 const affineTransform: AffineTransform = {
@@ -454,5 +458,356 @@ describe('parcel_zoning_classifier', () => {
       'PCD',
       'RS-2'
     ]);
+  });
+
+  it('combines Option 3 (auto-defaulted RA PDF outlines) and Option 2 (post-pass for stacked condos in M-1) without altering normal parcels', async () => {
+    const hybridLegend = {
+      boundary_line: '#000000',
+      zones: [
+        { code: 'RS-2', description: 'Residential Single', color: '#ffd37e' },
+        { code: 'RA', description: 'Residential Apartment', color: '#a87000' },
+        { code: 'M-1', description: 'Light Industrial', color: '#e600a9' }
+      ]
+    };
+
+    const makeVectorRect = (
+      zoneIndex: number,
+      x0: number,
+      y0: number,
+      x1: number,
+      y1: number
+    ) => ({
+      legendItem: hybridLegend.zones[zoneIndex],
+      zoneIndex,
+      outerRing: [
+        { x: x0, y: y0 },
+        { x: x1, y: y0 },
+        { x: x1, y: y1 },
+        { x: x0, y: y1 },
+        { x: x0, y: y0 }
+      ],
+      holes: [],
+      pdfArea: (x1 - x0) * (y1 - y0),
+      confidence: 0.96
+    });
+
+    const vectorPolygons = [
+      // RS-2 residential block [10..50, 10..40]
+      makeVectorRect(0, 10, 10, 50, 40),
+      // RA apartment complex lot (like 1000 Urlin Ave) [10..60, 60..110]
+      makeVectorRect(1, 10, 60, 60, 110),
+      // M-1 superblock [80..180, 10..110]: left half normal industrial, right half redeveloped stacked condos + common grounds
+      makeVectorRect(2, 80, 10, 180, 110)
+    ];
+
+    const parcels = [
+      // 2 normal RS-2 single-family parcels
+      makeParcelFeatureFromPdfRect(10, 10, 30, 40),
+      makeParcelFeatureFromPdfRect(30, 10, 50, 40),
+      // 5 stacked condo-unit footprints floating inside RA lot (like 1000 Urlin Ave tower)
+      ...Array.from({ length: 5 }, () =>
+        makeParcelFeatureFromPdfRect(28, 78, 42, 92)
+      ),
+      // 2 normal M-1 industrial parcels on left half of M-1 superblock
+      makeParcelFeatureFromPdfRect(80, 10, 130, 60),
+      makeParcelFeatureFromPdfRect(80, 60, 130, 110),
+      // 4 stacked condo footprints inside right half of M-1 superblock (non-RA zone!)
+      ...Array.from({ length: 4 }, () =>
+        makeParcelFeatureFromPdfRect(145, 45, 165, 75)
+      )
+    ];
+
+    const parcelBlob = new Blob([
+      JSON.stringify({ type: 'FeatureCollection', features: parcels })
+    ]);
+
+    const result = await classifyParcelsFromPdfZoning({
+      parcelFile: parcelBlob,
+      transform: affineTransform,
+      pdfPageWidth: 200,
+      pdfPageHeight: 200,
+      legend: hybridLegend,
+      sourceName: 'gvh_hybrid.pdf',
+      vectorPolygons,
+      hasRasterMapLayer: false,
+      mode: 'classify_parcels'
+    });
+
+    // Option 3 bypassed RA (1 exact PDF outline replacing 5 stacked RA condo parcels)
+    expect(result.pdfOutlineZoneCount).toBe(1);
+    expect(result.pdfOutlineFeatureCount).toBe(1);
+
+    // Option 2 circled back on M-1 (replaced 4 stacked M-1 condo parcels, left 2 normal M-1 & 2 normal RS-2 parcels untouched!)
+    expect(result.postPassReplacedParcelCount).toBe(4);
+    expect(result.postPassFallbackCount).toBe(1);
+
+    // Total features: 2 normal RS-2 + 2 normal M-1 + 1 M-1 post-pass fallback + 1 RA PDF outline = 6
+    expect(result.features).toHaveLength(6);
+
+    const rs2Features = result.features.filter(
+      (f) => f.properties.raw_zoning_label === 'RS-2'
+    );
+    const raFeatures = result.features.filter(
+      (f) => f.properties.raw_zoning_label === 'RA'
+    );
+    const m1Features = result.features.filter(
+      (f) => f.properties.raw_zoning_label === 'M-1'
+    );
+
+    expect(rs2Features).toHaveLength(2);
+    expect(raFeatures).toHaveLength(1);
+    expect(m1Features).toHaveLength(3);
+
+    // Every feature keeps human_confirmed: false (human-in-the-loop guardrail)
+    expect(result.features.every((f) => !f.properties.human_confirmed)).toBe(
+      true
+    );
+
+    // RA PDF outline feature covers full [10..60, 60..110] lot with high confidence
+    expect(raFeatures[0].properties.confidence).toBeGreaterThanOrEqual(0.9);
+    expect(raFeatures[0].properties.notes).toContain('PDF outline used');
+
+    // M-1 post-pass fallback is flagged (< 0.5) for human review while normal M-1 parcels stay high-confidence
+    const m1Fallback = m1Features.find((f) =>
+      f.properties.notes?.includes('High-density fallback')
+    );
+    const m1Normal = m1Features.filter(
+      (f) => !f.properties.notes?.includes('High-density fallback')
+    );
+    expect(m1Fallback).toBeDefined();
+    expect(m1Fallback!.properties.confidence).toBeLessThan(0.5);
+    expect(m1Normal).toHaveLength(2);
+    expect(m1Normal.every((f) => f.properties.confidence > 0.8)).toBe(true);
+
+    // Normal RS-2 & M-1 parcels + RA PDF outline pass strict schema validation without errors
+    const highConfFeatures = result.features.filter(
+      (f) => f.properties.confidence >= 0.5
+    );
+    expect(validateFeatureCollection(highConfFeatures)).toEqual([]);
+
+    // User override: forcing RA back to 'parcel' and disabling post-pass returns raw parcel geometries
+    const overridden = await classifyParcelsFromPdfZoning({
+      parcelFile: parcelBlob,
+      transform: affineTransform,
+      pdfPageWidth: 200,
+      pdfPageHeight: 200,
+      legend: {
+        ...hybridLegend,
+        zones: hybridLegend.zones.map((z) =>
+          z.code === 'RA' ? { ...z, geometry_source: 'parcel' as const } : z
+        )
+      },
+      sourceName: 'gvh_hybrid.pdf',
+      vectorPolygons,
+      hasRasterMapLayer: false,
+      enableHighDensityPostPass: false,
+      mode: 'classify_parcels'
+    });
+    expect(overridden.pdfOutlineFeatureCount).toBe(0);
+    expect(overridden.postPassFallbackCount).toBe(0);
+    expect(overridden.features).toHaveLength(13);
+
+    // In dissolve_parcels mode, M-1 normal parcels + M-1 post-pass fallback merge into 1 contiguous M-1 polygon
+    const dissolved = await classifyParcelsFromPdfZoning({
+      parcelFile: parcelBlob,
+      transform: affineTransform,
+      pdfPageWidth: 200,
+      pdfPageHeight: 200,
+      legend: hybridLegend,
+      sourceName: 'gvh_hybrid.pdf',
+      vectorPolygons,
+      hasRasterMapLayer: false,
+      mode: 'dissolve_parcels'
+    });
+    expect(
+      dissolved.features.filter((f) => f.properties.raw_zoning_label === 'M-1')
+    ).toHaveLength(1);
+    expect(
+      dissolved.features.filter((f) => f.properties.raw_zoning_label === 'RA')
+    ).toHaveLength(1);
+    expect(
+      dissolved.features.filter((f) => f.properties.raw_zoning_label === 'RS-2')
+    ).toHaveLength(1);
+  });
+
+  it('applies hybrid Option 3 (RA PDF outlines) and Option 2 (M-1 stacked condo fallback) on real GVH map__EMHT.pdf', async () => {
+    const pdfPath = path.resolve(
+      process.cwd(),
+      'PDF Examples/GVH map__EMHT.pdf'
+    );
+    if (!fs.existsSync(pdfPath)) return;
+
+    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    const data = new Uint8Array(fs.readFileSync(pdfPath));
+    const doc = await pdfjs.getDocument({ data, useSystemFonts: true }).promise;
+    const page = await doc.getPage(1);
+    const vp = page.getViewport({ scale: 1 });
+    const opList = await page.getOperatorList();
+
+    const gvhLegend = {
+      boundary_line: '#000000',
+      zones: [
+        {
+          code: 'RS-2',
+          description: 'Residential Single',
+          color: '#ffd37e',
+          symbol_type: 'fill' as const,
+          calibration_source: 'vector' as const
+        },
+        {
+          code: 'RA',
+          description: 'Residential Apartment',
+          color: '#a87000',
+          symbol_type: 'fill' as const,
+          calibration_source: 'vector' as const
+        },
+        {
+          code: 'M-1',
+          description: 'Light Industrial',
+          color: '#e600a9',
+          symbol_type: 'fill' as const,
+          calibration_source: 'vector' as const
+        }
+      ]
+    };
+
+    const legendRect = { x: 2844, y: 2125, width: 498, height: 208 };
+    const vectorPolygons = extractVectorZoningFromOperatorList(
+      opList,
+      vp,
+      gvhLegend.zones,
+      { metersPerPdfUnit: 0.7, minAreaM2: 8, excludedRegions: [legendRect] }
+    );
+
+    const gvhTransform: AffineTransform = {
+      type: 'affine',
+      lon: { a: 0.000008, b: 0, c: -83.055 },
+      lat: { d: 0, e: -0.0000063, f: 40.002 }
+    };
+
+    const makeGvhParcelRect = (
+      x0: number,
+      y0: number,
+      x1: number,
+      y1: number
+    ) => {
+      const p00 = transformPoint(gvhTransform, { x: x0, y: y0 });
+      const p10 = transformPoint(gvhTransform, { x: x1, y: y0 });
+      const p11 = transformPoint(gvhTransform, { x: x1, y: y1 });
+      const p01 = transformPoint(gvhTransform, { x: x0, y: y1 });
+      return {
+        type: 'Feature',
+        properties: {},
+        geometry: {
+          type: 'Polygon',
+          coordinates: [
+            [
+              [p00.lon, p00.lat],
+              [p10.lon, p10.lat],
+              [p11.lon, p11.lat],
+              [p01.lon, p01.lat],
+              [p00.lon, p00.lat]
+            ]
+          ]
+        }
+      };
+    };
+
+    const largestByCode = (code: string) =>
+      vectorPolygons
+        .filter((p) => p.legendItem.code === code)
+        .sort((a, b) => b.pdfArea - a.pdfArea)[0];
+
+    const largestRa = largestByCode('RA');
+    const largestRs2 = largestByCode('RS-2');
+    const smallestM1 = vectorPolygons
+      .filter((p) => p.legendItem.code === 'M-1')
+      .sort((a, b) => a.pdfArea - b.pdfArea)[0];
+
+    const poleOf = (vpPoly: typeof largestRa) => {
+      const rings = [
+        vpPoly.outerRing.map((p): [number, number] => [p.x, p.y]),
+        ...vpPoly.holes.map((h) => h.map((p): [number, number] => [p.x, p.y]))
+      ];
+      return polylabel(rings, 0.5);
+    };
+
+    const raPole = poleOf(largestRa);
+    const m1Pole = poleOf(smallestM1);
+
+    // Realistic normal RS-2 single-family lot polygon matching a real RS-2 vector lot on GVH map
+    const normalRs2Lot = {
+      type: 'Feature',
+      properties: {},
+      geometry: {
+        type: 'Polygon',
+        coordinates: [
+          largestRs2.outerRing.map((pt) => {
+            const m = transformPoint(gvhTransform, pt);
+            return [m.lon, m.lat];
+          })
+        ]
+      }
+    };
+
+    const parcels = [
+      // Normal RS-2 parcel covering its lot cleanly
+      normalRs2Lot,
+      // 5 stacked condo footprints inside largest RA lot (e.g. 1000 Urlin Ave)
+      ...Array.from({ length: 5 }, () =>
+        makeGvhParcelRect(
+          raPole[0] - 8,
+          raPole[1] - 8,
+          raPole[0] + 8,
+          raPole[1] + 8
+        )
+      ),
+      // 4 stacked condo footprints inside an M-1 block (non-RA zone!)
+      ...Array.from({ length: 4 }, () =>
+        makeGvhParcelRect(
+          m1Pole[0] - 8,
+          m1Pole[1] - 8,
+          m1Pole[0] + 8,
+          m1Pole[1] + 8
+        )
+      )
+    ];
+
+    const result = await classifyParcelsFromPdfZoning({
+      parcelFile: new Blob([
+        JSON.stringify({ type: 'FeatureCollection', features: parcels })
+      ]),
+      transform: gvhTransform,
+      pdfPageWidth: vp.width,
+      pdfPageHeight: vp.height,
+      legend: gvhLegend,
+      sourceName: 'GVH map__EMHT.pdf',
+      vectorPolygons,
+      hasRasterMapLayer: false,
+      excludedRegions: [legendRect],
+      mode: 'classify_parcels'
+    });
+
+    // Option 3: RA defaulted to PDF outline -> all 22 real RA vector outlines emitted
+    expect(result.pdfOutlineZoneCount).toBe(1);
+    expect(result.pdfOutlineFeatureCount).toBe(22);
+
+    // Normal RS-2 parcel kept untouched
+    const rs2Features = result.features.filter(
+      (f) => f.properties.raw_zoning_label === 'RS-2'
+    );
+    expect(rs2Features).toHaveLength(1);
+    expect(rs2Features[0].properties.confidence).toBeGreaterThan(0.8);
+
+    // Option 2: 4 stacked M-1 condo parcels replaced by 1 clean M-1 PDF outline fallback flagged for review
+    expect(result.postPassReplacedParcelCount).toBe(4);
+    expect(result.postPassFallbackCount).toBe(1);
+    const m1Features = result.features.filter(
+      (f) => f.properties.raw_zoning_label === 'M-1'
+    );
+    expect(m1Features).toHaveLength(1);
+    expect(m1Features[0].properties.confidence).toBeLessThan(0.5);
+    expect(m1Features[0].properties.human_confirmed).toBe(false);
+    expect(m1Features[0].properties.notes).toContain('stacked/overlapping');
   });
 });

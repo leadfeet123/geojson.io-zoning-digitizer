@@ -387,4 +387,117 @@ describe('PdfViewer workspace control', () => {
     act(() => root.unmount());
     context.mockRestore();
   });
+
+  it('defaults high-density legend zones to PDF outline with per-zone toggles and exposes the high-density post-pass checkbox', async () => {
+    const { extractedLegendAtom } = await import('state/digitizer');
+    const store = createStore();
+    store.set(extractedLegendAtom, {
+      boundary_line: '#000000',
+      zones: [
+        {
+          code: 'RS-2',
+          description: 'Residential Single',
+          color: '#ffd37e',
+          symbol_type: 'fill',
+          calibration_source: 'vector'
+        },
+        {
+          code: 'RA',
+          description: 'Residential Apartment',
+          color: '#a87000',
+          symbol_type: 'fill',
+          calibration_source: 'vector'
+        },
+        {
+          code: 'GAOD',
+          description: 'Grandview Avenue Overlay District',
+          color: '#8500a8',
+          symbol_type: 'outline',
+          calibration_source: 'vector'
+        }
+      ]
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const file = new File(['pdf'], 'gvh.pdf', { type: 'application/pdf' });
+    Object.defineProperty(file, 'arrayBuffer', {
+      value: () => Promise.resolve(new ArrayBuffer(0))
+    });
+    const context = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue({} as CanvasRenderingContext2D);
+
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <PdfViewer file={file} />
+        </Provider>
+      );
+      await Promise.resolve();
+    });
+
+    const workflow = Array.from(container.querySelectorAll('button')).find(
+      (item) => item.textContent?.includes('Legend & shape extraction')
+    );
+    act(() => workflow?.click());
+
+    const rs2Toggle = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Geometry mode for RS-2: Parcel. Click to use PDF outline"]'
+    );
+    const raToggle = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Geometry mode for RA: PDF outline. Click to use parcels"]'
+    );
+    expect(rs2Toggle).not.toBeNull();
+    expect(rs2Toggle?.getAttribute('aria-pressed')).toBe('false');
+    expect(raToggle).not.toBeNull();
+    expect(raToggle?.getAttribute('aria-pressed')).toBe('true');
+
+    // Outline-only overlay should not have a geometry toggle button
+    expect(
+      container.querySelector('button[aria-label*="Geometry mode for GAOD"]')
+    ).toBeNull();
+
+    // Clicking RA switches it to Parcel; clicking RS-2 switches it to PDF outline
+    act(() => raToggle?.click());
+    expect(store.get(extractedLegendAtom)?.zones[1].geometry_source).toBe(
+      'parcel'
+    );
+    act(() => rs2Toggle?.click());
+    expect(store.get(extractedLegendAtom)?.zones[0].geometry_source).toBe(
+      'pdf_outline'
+    );
+
+    // Load a parcel GeoJSON file to verify the Option 2 post-pass checkbox appears checked by default
+    const parcelInput = container.querySelector<HTMLInputElement>(
+      'input[accept*="geojson"]'
+    );
+    const parcelGeoJson = new File(
+      [JSON.stringify({ type: 'FeatureCollection', features: [] })],
+      'parcels.geojson',
+      { type: 'application/geo+json' }
+    );
+    Object.defineProperty(parcelInput!, 'files', {
+      value: [parcelGeoJson],
+      configurable: true
+    });
+    act(() => {
+      parcelInput?.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    const postPassCheckbox = container.querySelector<HTMLInputElement>(
+      '#parcel-high-density-postpass'
+    );
+    expect(postPassCheckbox).not.toBeNull();
+    expect(postPassCheckbox?.checked).toBe(true);
+
+    act(() => {
+      postPassCheckbox?.click();
+    });
+    expect(postPassCheckbox?.checked).toBe(false);
+
+    act(() => root.unmount());
+    context.mockRestore();
+  });
 });

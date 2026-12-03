@@ -5,11 +5,19 @@ import polylabel from 'polylabel';
 import {
   createLegendColorLut,
   isPixelLocallyFlat,
+  isSolidFillLegendItem,
   type LegendColorLut,
   type RgbaImageLike
 } from 'app/lib/color_calibration';
 import { newFeatureId } from 'app/lib/id';
 import type { LegendResult } from 'app/lib/ocr_adapter';
+import {
+  resolveZoneGeometrySource,
+  runHighDensityAnomalyPostPass,
+  type ClassifiedParcelItem,
+  type HighDensityPostPassOptions,
+  type PdfZoneGeometry
+} from 'app/lib/parcel_exception_engine';
 import {
   clipMultiPolygonAgainstPdfRects,
   type PdfRect
@@ -17,7 +25,9 @@ import {
 import type { VectorExtractedPolygon } from 'app/lib/pdf_vector_extractor';
 import {
   computePdfPageBoundsOnMap,
+  estimateMetersPerPdfUnit,
   inverseTransformPoint,
+  transformPoint,
   type SolvedTransform
 } from 'app/lib/transform_engine';
 import type { MultiPolygon, Polygon } from 'types';
@@ -42,6 +52,11 @@ export interface ParcelZoningClassificationOptions {
   legend: LegendResult;
   sourceName: string;
   vectorPolygons?: ReadonlyArray<VectorExtractedPolygon>;
+  /**
+   * Optional raster-extracted zoning polygons in unscaled PDF coordinates used as
+   * PDF-outline fallbacks on raster-only PDFs where `vectorPolygons` is empty.
+   */
+  rasterZonePolygons?: ReadonlyArray<VectorExtractedPolygon>;
   rasterImage?: RgbaImageLike | null;
   rasterScale?: number;
   /**
@@ -53,6 +68,22 @@ export interface ParcelZoningClassificationOptions {
   excludedRegions?: ReadonlyArray<PdfRect>;
   mode?: 'classify_parcels' | 'dissolve_parcels';
   marginMeters?: number;
+  /**
+   * When true (default), zones resolved to `'pdf_outline'` (high-density defaults
+   * like Residential Apartment or explicit user overrides) emit direct PDF outlines
+   * instead of parcel geometries while normal zones remain unchanged.
+   */
+  enableZonePdfOutlineOverrides?: boolean;
+  /**
+   * When true (default), runs the post-pass anomaly detector ("circle back") to
+   * replace stacked condo footprints / floating building islands and fill compact
+   * enclosed building cutouts from PDF outlines without altering normal parcels.
+   */
+  enableHighDensityPostPass?: boolean;
+  /** Optional threshold overrides for the Option 2 high-density anomaly post-pass. */
+  highDensityPostPassOptions?: Partial<
+    Omit<HighDensityPostPassOptions, 'metersPerPdfUnit' | 'bypassedZoneIndices'>
+  >;
   onStatus?: (message: string) => void;
 }
 
@@ -64,6 +95,14 @@ export interface ParcelZoningClassificationResult {
   classifiedParcelCount: number;
   unzonedParcelCount: number;
   ambiguousParcelCount: number;
+  /** Number of legend zones bypassed to direct PDF outlines (Option 3). */
+  pdfOutlineZoneCount: number;
+  /** Number of features emitted directly from PDF outlines via Option 3 overrides. */
+  pdfOutlineFeatureCount: number;
+  /** Number of PDF fallback polygons emitted by the Option 2 high-density post-pass. */
+  postPassFallbackCount: number;
+  /** Number of stacked/incomplete condo parcels replaced by the Option 2 post-pass. */
+  postPassReplacedParcelCount: number;
 }
 
 interface ParsedParcelCandidate {
@@ -71,13 +110,7 @@ interface ParsedParcelCandidate {
   bbox: [number, number, number, number];
 }
 
-interface ClassifiedParcelRecord {
-  zoneIndex: number;
-  confidence: number;
-  notes?: string;
-  mapMultiPoly: PolyCoords[];
-  pdfArea: number;
-}
+type ClassifiedParcelRecord = ClassifiedParcelItem;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -203,12 +236,16 @@ export async function classifyParcelsFromPdfZoning(
     legend,
     sourceName,
     vectorPolygons = [],
+    rasterZonePolygons = [],
     rasterImage = null,
     rasterScale = 1,
     hasRasterMapLayer,
     excludedRegions = [],
     mode = 'classify_parcels',
     marginMeters = 25,
+    enableZonePdfOutlineOverrides = true,
+    enableHighDensityPostPass = true,
+    highDensityPostPassOptions,
     onStatus
   } = options;
 
@@ -223,7 +260,11 @@ export async function classifyParcelsFromPdfZoning(
       inBoundsParcelCount: 0,
       classifiedParcelCount: 0,
       unzonedParcelCount: 0,
-      ambiguousParcelCount: 0
+      ambiguousParcelCount: 0,
+      pdfOutlineZoneCount: 0,
+      pdfOutlineFeatureCount: 0,
+      postPassFallbackCount: 0,
+      postPassReplacedParcelCount: 0
     };
   }
 
@@ -247,7 +288,11 @@ export async function classifyParcelsFromPdfZoning(
       inBoundsParcelCount: 0,
       classifiedParcelCount: 0,
       unzonedParcelCount: 0,
-      ambiguousParcelCount: 0
+      ambiguousParcelCount: 0,
+      pdfOutlineZoneCount: 0,
+      pdfOutlineFeatureCount: 0,
+      postPassFallbackCount: 0,
+      postPassReplacedParcelCount: 0
     };
   }
 
@@ -262,7 +307,6 @@ export async function classifyParcelsFromPdfZoning(
 
   const classifiedRecords: ClassifiedParcelRecord[] = [];
   let inBoundsParcelCount = 0;
-  let ambiguousParcelCount = 0;
 
   for (const candidate of candidates) {
     const pdfMultiPoly: PolyCoords[] = candidate.mapMultiPoly.map((poly) =>
@@ -328,23 +372,139 @@ export async function classifyParcelsFromPdfZoning(
 
     if (!decision) continue;
 
-    if (decision.confidence < 0.5) {
-      ambiguousParcelCount++;
-    }
-
     classifiedRecords.push({
+      id: classifiedRecords.length,
       zoneIndex: decision.zoneIndex,
       confidence: decision.confidence,
       notes: decision.notes,
       mapMultiPoly: candidate.mapMultiPoly,
-      pdfArea: pdfStats.area
+      pdfMultiPoly: evalPdfMultiPoly,
+      pdfBbox: evalPdfStats.bbox,
+      pdfArea: evalPdfStats.area
     });
   }
 
+  // Hybrid Option 3 + Option 2 exception layer (runs without altering normal parcel logic)
+  const pdfZoneGeometries = buildPdfZoneGeometries(
+    vectorPolygons.length > 0 ? vectorPolygons : rasterZonePolygons,
+    legend.zones.length
+  );
+
+  // Option 3: Per-zone PDF outline overrides (auto-defaulted high-density zones + user toggles)
+  const activeBypassedZoneIndices = new Set<number>();
+  const option3OutlineRecords: ClassifiedParcelRecord[] = [];
+  if (enableZonePdfOutlineOverrides && pdfZoneGeometries.length > 0) {
+    const requestedBypassZones = new Set<number>();
+    legend.zones.forEach((zone, index) => {
+      if (
+        isSolidFillLegendItem(zone) &&
+        resolveZoneGeometrySource(zone) === 'pdf_outline'
+      ) {
+        requestedBypassZones.add(index);
+      }
+    });
+
+    if (requestedBypassZones.size > 0) {
+      for (const gz of pdfZoneGeometries) {
+        if (!requestedBypassZones.has(gz.zoneIndex)) continue;
+        const mapPoly = pdfPolyToMapPoly(gz.pdfPoly, transform);
+        if (!mapPoly) continue;
+        activeBypassedZoneIndices.add(gz.zoneIndex);
+        const zone = legend.zones[gz.zoneIndex];
+        const label = zone.code || zone.description;
+        option3OutlineRecords.push({
+          id: -1 - option3OutlineRecords.length,
+          zoneIndex: gz.zoneIndex,
+          confidence: roundConfidence(gz.confidence),
+          notes: `PDF outline used for ${label} (parcel snapping bypassed)`,
+          mapMultiPoly: [mapPoly],
+          pdfMultiPoly: [gz.pdfPoly],
+          pdfBbox: gz.pdfBbox,
+          pdfArea: gz.pdfArea
+        });
+      }
+    }
+  }
+
+  // Option 2: Post-pass ("circle back") high-density anomaly detection for non-bypassed zones
+  let retainedRecords: ClassifiedParcelRecord[] = classifiedRecords.filter(
+    (rec) => !activeBypassedZoneIndices.has(rec.zoneIndex)
+  );
+  const postPassFallbackRecords: ClassifiedParcelRecord[] = [];
+  let postPassReplacedParcelCount = 0;
+
+  if (
+    enableHighDensityPostPass &&
+    pdfZoneGeometries.length > 0 &&
+    retainedRecords.length > 0
+  ) {
+    onStatus?.(
+      'Running post-pass check for stacked high-density parcels and un-parceled gaps...'
+    );
+    const metersPerPdfUnit = estimateMetersPerPdfUnit(transform);
+    const postPass = runHighDensityAnomalyPostPass(
+      classifiedRecords,
+      pdfZoneGeometries,
+      {
+        metersPerPdfUnit,
+        bypassedZoneIndices: activeBypassedZoneIndices,
+        ...highDensityPostPassOptions
+      }
+    );
+
+    if (postPass.fallbackPolygons.length > 0) {
+      const emittedFallbacks: ClassifiedParcelRecord[] = [];
+      for (const fb of postPass.fallbackPolygons) {
+        const mapPoly = pdfPolyToMapPoly(fb.pdfPoly, transform);
+        if (!mapPoly) continue;
+        emittedFallbacks.push({
+          id: -100000 - emittedFallbacks.length,
+          zoneIndex: fb.zoneIndex,
+          confidence: fb.confidence,
+          notes: fb.notes,
+          mapMultiPoly: [mapPoly],
+          pdfMultiPoly: [fb.pdfPoly],
+          pdfBbox: computeMultiPolyPdfBoundsAndArea([fb.pdfPoly]).bbox,
+          pdfArea: fb.pdfArea
+        });
+      }
+      if (emittedFallbacks.length > 0) {
+        retainedRecords = classifiedRecords.filter((rec) =>
+          postPass.retainedParcelIds.has(rec.id)
+        );
+        postPassFallbackRecords.push(...emittedFallbacks);
+        postPassReplacedParcelCount = postPass.replacedParcelIds.size;
+      }
+    }
+  }
+
+  const finalParcelAndFallbackRecords = [
+    ...retainedRecords,
+    ...postPassFallbackRecords
+  ];
+  const ambiguousParcelCount = finalParcelAndFallbackRecords.filter(
+    (rec) => rec.confidence < 0.5
+  ).length;
+
   const features =
     mode === 'dissolve_parcels'
-      ? buildDissolvedZoneFeatures(classifiedRecords, legend, sourceName)
-      : buildIndividualParcelFeatures(classifiedRecords, legend, sourceName);
+      ? [
+          ...buildDissolvedZoneFeatures(
+            finalParcelAndFallbackRecords,
+            legend,
+            sourceName
+          ),
+          ...buildIndividualParcelFeatures(
+            option3OutlineRecords,
+            legend,
+            sourceName
+          )
+        ]
+      : buildIndividualParcelFeatures(
+          [...finalParcelAndFallbackRecords, ...option3OutlineRecords],
+          legend,
+          sourceName
+        );
 
   return {
     features,
@@ -355,7 +515,11 @@ export async function classifyParcelsFromPdfZoning(
       0,
       inBoundsParcelCount - classifiedRecords.length
     ),
-    ambiguousParcelCount
+    ambiguousParcelCount,
+    pdfOutlineZoneCount: activeBypassedZoneIndices.size,
+    pdfOutlineFeatureCount: option3OutlineRecords.length,
+    postPassFallbackCount: postPassFallbackRecords.length,
+    postPassReplacedParcelCount
   };
 }
 
@@ -936,6 +1100,16 @@ function buildDissolvedZoneFeatures(
       totalWeight > 0 ? weightedConf / totalWeight : 0.7
     );
 
+    const fallbackNotes = Array.from(
+      new Set(
+        group
+          .filter((r) => r.notes?.startsWith('High-density fallback'))
+          .map((r) => r.notes!)
+      )
+    );
+    const dissolvedNotes =
+      fallbackNotes.length > 0 ? fallbackNotes.join('; ') : undefined;
+
     try {
       const inputs = group.map((r) => r.mapMultiPoly);
       const dissolved: PolyCoords[] =
@@ -958,7 +1132,8 @@ function buildDissolvedZoneFeatures(
             confidence: zoneConfidence,
             source_type: 'digitized',
             source_name: sourceName,
-            human_confirmed: false
+            human_confirmed: false,
+            ...(dissolvedNotes ? { notes: dissolvedNotes } : {})
           }
         });
       }
@@ -971,6 +1146,93 @@ function buildDissolvedZoneFeatures(
   }
 
   return features;
+}
+
+function buildPdfZoneGeometries(
+  polygons: ReadonlyArray<VectorExtractedPolygon>,
+  zoneCount: number
+): PdfZoneGeometry[] {
+  const result: PdfZoneGeometry[] = [];
+  for (const vp of polygons) {
+    if (
+      vp.zoneIndex < 0 ||
+      vp.zoneIndex >= zoneCount ||
+      vp.outerRing.length < 4
+    ) {
+      continue;
+    }
+    const outer = closePdfRing(vp.outerRing.map((p): Pair => [p.x, p.y]));
+    if (outer.length < 4) continue;
+    const holes = vp.holes
+      .map((hole) => closePdfRing(hole.map((p): Pair => [p.x, p.y])))
+      .filter((r) => r.length >= 4);
+    const pdfPoly: PolyCoords = [outer, ...holes];
+    const stats = computeMultiPolyPdfBoundsAndArea([pdfPoly]);
+    const pdfArea = vp.pdfArea > 0 ? vp.pdfArea : stats.area;
+    if (pdfArea <= 1e-6) continue;
+    result.push({
+      zoneIndex: vp.zoneIndex,
+      pdfPoly,
+      pdfBbox: stats.bbox,
+      pdfArea,
+      confidence: vp.confidence
+    });
+  }
+  return result;
+}
+
+function closePdfRing(ring: Ring): Ring {
+  const cleaned: Ring = [];
+  for (const pt of ring) {
+    if (!Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) continue;
+    if (cleaned.length > 0) {
+      const prev = cleaned[cleaned.length - 1];
+      if (prev[0] === pt[0] && prev[1] === pt[1]) continue;
+    }
+    cleaned.push([pt[0], pt[1]]);
+  }
+  if (cleaned.length < 3) return [];
+  const first = cleaned[0];
+  const last = cleaned[cleaned.length - 1];
+  if (first[0] !== last[0] || first[1] !== last[1]) {
+    cleaned.push([first[0], first[1]]);
+  }
+  return cleaned.length >= 4 ? cleaned : [];
+}
+
+function pdfPolyToMapPoly(
+  pdfPoly: PolyCoords,
+  transform: SolvedTransform
+): PolyCoords | null {
+  if (pdfPoly.length === 0 || pdfPoly[0].length < 4) return null;
+  const mapRings: Ring[] = [];
+  for (let r = 0; r < pdfPoly.length; r++) {
+    const transformed: Ring = [];
+    for (const [x, y] of pdfPoly[r]) {
+      const m = transformPoint(transform, { x, y });
+      if (!Number.isFinite(m.lon) || !Number.isFinite(m.lat)) continue;
+      if (transformed.length > 0) {
+        const prev = transformed[transformed.length - 1];
+        if (prev[0] === m.lon && prev[1] === m.lat) continue;
+      }
+      transformed.push([m.lon, m.lat]);
+    }
+    if (transformed.length < 3) {
+      if (r === 0) return null;
+      continue;
+    }
+    const first = transformed[0];
+    const last = transformed[transformed.length - 1];
+    if (first[0] !== last[0] || first[1] !== last[1]) {
+      transformed.push([first[0], first[1]]);
+    }
+    if (transformed.length < 4) {
+      if (r === 0) return null;
+      continue;
+    }
+    mapRings.push(transformed);
+  }
+  return mapRings.length > 0 ? mapRings : null;
 }
 
 function computeMultiPolyPdfBoundsAndArea(multi: PolyCoords[]): {

@@ -1,6 +1,7 @@
 import { rewindGeometry } from '@placemarkio/geojson-rewind';
 import {
   calibrateLegendSwatches,
+  isSolidFillLegendItem,
   type VectorLegendSwatch
 } from 'app/lib/color_calibration';
 import { newFeatureId } from 'app/lib/id';
@@ -9,6 +10,10 @@ import {
   type LegendResult,
   type OcrAdapter
 } from 'app/lib/ocr_adapter';
+import {
+  applyDefaultZoneGeometrySources,
+  resolveZoneGeometrySource
+} from 'app/lib/parcel_exception_engine';
 import {
   isPointInAnyPdfRect,
   isRectFullyExcluded,
@@ -94,6 +99,10 @@ export interface ZoningExtractionPipelineParams {
   parcelFile?: Blob | null;
   parcelMode?: ParcelExtractionMode;
   snapToleranceMeters?: number;
+  /** When true (default), zones resolved to 'pdf_outline' bypass parcel geometry/snapping. */
+  enableZonePdfOutlineOverrides?: boolean;
+  /** When true (default), runs the post-pass anomaly check for stacked condos and un-parceled gaps. */
+  enableHighDensityPostPass?: boolean;
   extractionEngine?: SpatialExtractionEngine;
   onStatus?: (message: string) => void;
 }
@@ -285,39 +294,48 @@ export async function extractCalibratedLegendFromCrop(
           b: 255,
           a: 255
         });
-        return calibrateLegendSwatches(maskedImage, rawLegend, {
-          vectorSwatches
-        });
-      }
-      return calibrateLegendSwatches(imageData, rawLegend, { vectorSwatches });
-    } catch {
-      if (vectorSwatches.length > 0) {
-        return calibrateLegendSwatches(
-          { width: 0, height: 0, data: new Uint8ClampedArray(0) },
-          rawLegend,
-          { vectorSwatches }
+        return applyDefaultZoneGeometrySources(
+          calibrateLegendSwatches(maskedImage, rawLegend, {
+            vectorSwatches
+          })
         );
       }
-      return rawLegend;
+      return applyDefaultZoneGeometrySources(
+        calibrateLegendSwatches(imageData, rawLegend, { vectorSwatches })
+      );
+    } catch {
+      if (vectorSwatches.length > 0) {
+        return applyDefaultZoneGeometrySources(
+          calibrateLegendSwatches(
+            { width: 0, height: 0, data: new Uint8ClampedArray(0) },
+            rawLegend,
+            { vectorSwatches }
+          )
+        );
+      }
+      return applyDefaultZoneGeometrySources(rawLegend);
     }
   }
 
   if (vectorSwatches.length > 0) {
-    return calibrateLegendSwatches(
-      { width: 0, height: 0, data: new Uint8ClampedArray(0) },
-      rawLegend,
-      { vectorSwatches }
+    return applyDefaultZoneGeometrySources(
+      calibrateLegendSwatches(
+        { width: 0, height: 0, data: new Uint8ClampedArray(0) },
+        rawLegend,
+        { vectorSwatches }
+      )
     );
   }
 
-  return rawLegend;
+  return applyDefaultZoneGeometrySources(rawLegend);
 }
 
 /**
  * Runs the 3-stage maximum-accuracy zoning extraction pipeline:
  * 1. Solves PDF <-> WGS-84 transform and extracts vector zoning paths when available.
  * 2. Renders an offscreen ~3800px high-DPI PDF page when raster analysis is needed.
- * 3. Classifies survey-grade parcels (when Parcel GeoJSON is loaded) or selects
+ * 3. Classifies survey-grade parcels (when Parcel GeoJSON is loaded) with hybrid
+ *    high-density PDF-outline exceptions and anomaly post-pass, or selects
  *    the highest-fidelity vector/raster zoning polygons with holes preserved.
  */
 export async function runZoningExtractionPipeline(
@@ -334,6 +352,8 @@ export async function runZoningExtractionPipeline(
     parcelFile = null,
     parcelMode = 'classify_parcels',
     snapToleranceMeters = 5,
+    enableZonePdfOutlineOverrides = true,
+    enableHighDensityPostPass = true,
     extractionEngine = spatialExtractionEngine,
     onStatus
   } = params;
@@ -385,6 +405,7 @@ export async function runZoningExtractionPipeline(
 
   // Stage 3A: Parcel-driven zonal classification (default when Parcel GeoJSON is loaded)
   if (parcelFile && parcelMode !== 'snap_outlines') {
+    let highResCanvas: HTMLCanvasElement | null = null;
     let highResImageData: {
       width: number;
       height: number;
@@ -401,8 +422,108 @@ export async function runZoningExtractionPipeline(
         unscaledDims,
         excludedRegions
       );
+      highResCanvas = highRes.canvas;
       highResImageData = highRes.imageData;
       highResScale = highRes.scale;
+    }
+
+    // On raster-only PDFs (no vector fills), optionally extract raster PDF outlines
+    // so Option 3 PDF-outline zones and Option 2 anomaly post-pass have PDF reference geometry.
+    let rasterZonePolygons: VectorExtractedPolygon[] = [];
+    const hasPdfOutlineZones =
+      enableZonePdfOutlineOverrides &&
+      legend.zones.some(
+        (z) =>
+          isSolidFillLegendItem(z) &&
+          resolveZoneGeometrySource(z) === 'pdf_outline'
+      );
+
+    if (
+      vectorPolygons.length === 0 &&
+      highResCanvas &&
+      (hasPdfOutlineZones || enableHighDensityPostPass)
+    ) {
+      try {
+        const targetZones = enableHighDensityPostPass
+          ? legend.zones
+          : legend.zones.filter(
+              (z) =>
+                isSolidFillLegendItem(z) &&
+                resolveZoneGeometrySource(z) === 'pdf_outline'
+            );
+        if (targetZones.length > 0) {
+          const scaledExcluded = scalePdfRects(excludedRegions, highResScale);
+          const rawTextBoxes = await extractCanvasTextMaskBoxes(
+            pdfPage,
+            highResScale
+          );
+          const filteredTextBoxes =
+            scaledExcluded.length > 0
+              ? rawTextBoxes.filter(
+                  (box) =>
+                    !isPointInAnyPdfRect(
+                      { x: box.x + box.width / 2, y: box.y + box.height / 2 },
+                      scaledExcluded
+                    )
+                )
+              : rawTextBoxes;
+          const extractedRaster = await extractionEngine.extractShapes(
+            highResCanvas,
+            targetZones,
+            {
+              boundaryLineColor: legend.boundary_line,
+              metersPerPixel: metersPerPdfUnit / highResScale,
+              minAreaM2: 10,
+              textMaskBoxes: filteredTextBoxes,
+              excludedBoxes: scaledExcluded
+            }
+          );
+          const invScale = 1 / Math.max(highResScale, 1e-6);
+          rasterZonePolygons = extractedRaster
+            .map((rp): VectorExtractedPolygon | null => {
+              const zoneIndex = legend.zones.indexOf(rp.legendItem);
+              if (zoneIndex < 0 || rp.pdfCoordinates.length < 3) return null;
+              const outerRing = rp.pdfCoordinates.map((pt) => ({
+                x: pt.x * invScale,
+                y: pt.y * invScale
+              }));
+              const first = outerRing[0];
+              const last = outerRing[outerRing.length - 1];
+              if (first.x !== last.x || first.y !== last.y) {
+                outerRing.push({ ...first });
+              }
+              if (outerRing.length < 4) return null;
+              const holes = (rp.pdfHoles ?? [])
+                .map((hole) => {
+                  const pts = hole.map((pt) => ({
+                    x: pt.x * invScale,
+                    y: pt.y * invScale
+                  }));
+                  if (pts.length >= 3) {
+                    const hf = pts[0];
+                    const hl = pts[pts.length - 1];
+                    if (hf.x !== hl.x || hf.y !== hl.y) {
+                      pts.push({ ...hf });
+                    }
+                  }
+                  return pts;
+                })
+                .filter((h) => h.length >= 4);
+              return {
+                legendItem: rp.legendItem,
+                zoneIndex,
+                outerRing,
+                holes,
+                pdfArea: 0,
+                confidence: rp.confidence ?? 0.7
+              };
+            })
+            .filter((item): item is VectorExtractedPolygon => item !== null);
+        }
+      } catch {
+        // Degrade gracefully to parcel-only classification if raster contour extraction is unavailable
+        rasterZonePolygons = [];
+      }
     }
 
     const classification = await classifyParcelsFromPdfZoning({
@@ -413,12 +534,15 @@ export async function runZoningExtractionPipeline(
       legend,
       sourceName,
       vectorPolygons,
+      rasterZonePolygons,
       rasterImage: highResImageData,
       rasterScale: highResScale,
       hasRasterMapLayer,
       excludedRegions,
       mode: parcelMode,
       marginMeters: Math.max(snapToleranceMeters, 25),
+      enableZonePdfOutlineOverrides,
+      enableHighDensityPostPass,
       onStatus
     });
 
@@ -426,6 +550,20 @@ export async function runZoningExtractionPipeline(
     if (classification.unzonedParcelCount > 0) {
       notesParts.push(
         `${classification.unzonedParcelCount} unzoned/background skipped`
+      );
+    }
+    if (classification.pdfOutlineFeatureCount > 0) {
+      notesParts.push(
+        `${classification.pdfOutlineFeatureCount} PDF outline${classification.pdfOutlineFeatureCount === 1 ? '' : 's'} used for ${classification.pdfOutlineZoneCount} high-density/override zone${classification.pdfOutlineZoneCount === 1 ? '' : 's'}`
+      );
+    }
+    if (classification.postPassFallbackCount > 0) {
+      const replacedText =
+        classification.postPassReplacedParcelCount > 0
+          ? ` replacing ${classification.postPassReplacedParcelCount} stacked/incomplete parcel${classification.postPassReplacedParcelCount === 1 ? '' : 's'}`
+          : '';
+      notesParts.push(
+        `${classification.postPassFallbackCount} post-pass PDF fallback${classification.postPassFallbackCount === 1 ? '' : 's'}${replacedText}`
       );
     }
     if (classification.ambiguousParcelCount > 0) {
@@ -436,10 +574,24 @@ export async function runZoningExtractionPipeline(
     const detailSuffix =
       notesParts.length > 0 ? ` (${notesParts.join('; ')})` : '';
 
+    const summaryNotes: string[] = [];
+    if (classification.pdfOutlineFeatureCount > 0) {
+      summaryNotes.push(
+        `${classification.pdfOutlineFeatureCount} PDF outline${classification.pdfOutlineFeatureCount === 1 ? '' : 's'} for high-density/override zones`
+      );
+    }
+    if (classification.postPassFallbackCount > 0) {
+      summaryNotes.push(
+        `${classification.postPassFallbackCount} post-pass high-density fallback${classification.postPassFallbackCount === 1 ? '' : 's'}`
+      );
+    }
+    if (classification.ambiguousParcelCount > 0) {
+      summaryNotes.push(
+        `${classification.ambiguousParcelCount} split or boundary-ambiguous parcel${classification.ambiguousParcelCount === 1 ? '' : 's'} flagged for review`
+      );
+    }
     const reviewNote =
-      classification.ambiguousParcelCount > 0
-        ? ` (${classification.ambiguousParcelCount} split or boundary-ambiguous parcel${classification.ambiguousParcelCount === 1 ? '' : 's'} flagged for review)`
-        : '';
+      summaryNotes.length > 0 ? ` (${summaryNotes.join('; ')})` : '';
 
     const parcelStatusMessage = `Scanned ${classification.scannedParcelCount} parcels; ${classification.inBoundsParcelCount} in PDF bounds; classified ${classification.classifiedParcelCount} zoned parcel${classification.classifiedParcelCount === 1 ? '' : 's'}${detailSuffix}.`;
 
@@ -557,6 +709,7 @@ export async function runZoningExtractionPipeline(
   let parcelStatusMessage: string | null = null;
   let snappedShapeCount = 0;
   let unchangedShapeCount = 0;
+  let bypassedSnapShapeCount = 0;
   let snappedVertexCount = 0;
 
   if (
@@ -575,6 +728,14 @@ export async function runZoningExtractionPipeline(
 
     if (parcelBoundaryIndex) {
       for (const poly of validPolygons) {
+        if (
+          enableZonePdfOutlineOverrides &&
+          resolveZoneGeometrySource(poly.legendItem) === 'pdf_outline'
+        ) {
+          bypassedSnapShapeCount++;
+          unchangedShapeCount++;
+          continue;
+        }
         const snap = snapPolygonToParcelBoundaries(
           poly.outerMapRing,
           parcelBoundaryIndex,
@@ -615,11 +776,15 @@ export async function runZoningExtractionPipeline(
   });
 
   const engineLabel = useVectors ? 'vector PDF paths' : 'high-DPI PDF analysis';
+  const bypassNote =
+    bypassedSnapShapeCount > 0
+      ? ` (${bypassedSnapShapeCount} bypassed via PDF-outline zone override)`
+      : '';
   const snapSummary =
     parcelFile && parcelMode === 'snap_outlines'
       ? parcelStatusMessage?.includes('found 0 ')
         ? ' No parcel edges were found in the extracted-shape bounds; PDF outlines were kept unchanged.'
-        : ` Parcel alignment adjusted ${snappedShapeCount} shape${snappedShapeCount === 1 ? '' : 's'} (${snappedVertexCount} vertices); kept ${unchangedShapeCount} PDF outline${unchangedShapeCount === 1 ? '' : 's'} unchanged.`
+        : ` Parcel alignment adjusted ${snappedShapeCount} shape${snappedShapeCount === 1 ? '' : 's'} (${snappedVertexCount} vertices); kept ${unchangedShapeCount} PDF outline${unchangedShapeCount === 1 ? '' : 's'} unchanged${bypassNote}.`
       : '';
 
   return {

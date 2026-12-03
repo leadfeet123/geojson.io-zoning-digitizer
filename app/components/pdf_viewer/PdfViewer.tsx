@@ -28,6 +28,10 @@ import {
   getExcludedRegionsForPage,
   isRectFullyExcluded
 } from 'app/lib/pdf_exclusion';
+import {
+  classifyHighDensityZone,
+  resolveZoneGeometrySource
+} from 'app/lib/parcel_exception_engine';
 import type { ParcelExtractionMode } from 'app/lib/parcel_zoning_classifier';
 import {
   extractCalibratedLegendFromCrop,
@@ -114,6 +118,8 @@ export function PdfViewer({
   const [parcelFile, setParcelFile] = useState<File | null>(null);
   const [parcelMode, setParcelMode] =
     useState<ParcelExtractionMode>('classify_parcels');
+  const [enableHighDensityPostPass, setEnableHighDensityPostPass] =
+    useState(true);
   const [parcelStatus, setParcelStatus] = useState<string | null>(null);
   const [snapToleranceInput, setSnapToleranceInput] = useState('5');
   const [shapeExtractionMessage, setShapeExtractionMessage] = useState<
@@ -148,6 +154,7 @@ export function PdfViewer({
     file,
     parcelFile,
     parcelMode,
+    enableHighDensityPostPass,
     controlPoints,
     activePage,
     snapToleranceInput,
@@ -159,6 +166,7 @@ export function PdfViewer({
     file,
     parcelFile,
     parcelMode,
+    enableHighDensityPostPass,
     controlPoints,
     activePage,
     snapToleranceInput,
@@ -568,14 +576,30 @@ export function PdfViewer({
 
         setExtractedLegend(legend);
         if (legend.zones.length > 0) {
-          const solidCount = legend.zones.filter(isSolidFillLegendItem).length;
+          const solidZones = legend.zones.filter(isSolidFillLegendItem);
+          const solidCount = solidZones.length;
           const ignoredCount = legend.zones.length - solidCount;
-          const ignoredNote =
-            ignoredCount > 0
-              ? ` (${ignoredCount} outline/non-fill ${ignoredCount === 1 ? 'symbol' : 'symbols'} ignored for fill matching)`
-              : '';
+          const pdfOutlineDefaults = solidZones.filter(
+            (z) => resolveZoneGeometrySource(z) === 'pdf_outline'
+          );
+          const details: string[] = [];
+          if (ignoredCount > 0) {
+            details.push(
+              `${ignoredCount} outline/non-fill ${ignoredCount === 1 ? 'symbol' : 'symbols'} ignored for fill matching`
+            );
+          }
+          if (pdfOutlineDefaults.length > 0) {
+            const labels = pdfOutlineDefaults
+              .map((z) => z.code || z.description)
+              .join(', ');
+            details.push(
+              `${pdfOutlineDefaults.length} high-density ${pdfOutlineDefaults.length === 1 ? 'zone' : 'zones'} defaulted to PDF outline: ${labels}`
+            );
+          }
+          const detailSuffix =
+            details.length > 0 ? ` (${details.join('; ')})` : '';
           setLegendCropMessage(
-            `Legend captured & calibrated: found ${solidCount} solid-fill zone${solidCount === 1 ? '' : 's'}${ignoredNote}.`
+            `Legend captured & calibrated: found ${solidCount} solid-fill zone${solidCount === 1 ? '' : 's'}${detailSuffix}.`
           );
         } else {
           setLegendCropMessage(
@@ -666,6 +690,7 @@ export function PdfViewer({
         parcelFile,
         parcelMode,
         snapToleranceMeters,
+        enableHighDensityPostPass,
         onStatus: (statusText) => {
           setShapeExtractionMessage(statusText);
           if (parcelFile) setParcelStatus(statusText);
@@ -677,6 +702,8 @@ export function PdfViewer({
         currentInputs.file !== inputs.file ||
         currentInputs.parcelFile !== inputs.parcelFile ||
         currentInputs.parcelMode !== inputs.parcelMode ||
+        currentInputs.enableHighDensityPostPass !==
+          inputs.enableHighDensityPostPass ||
         currentInputs.controlPoints !== inputs.controlPoints ||
         currentInputs.activePage !== inputs.activePage ||
         currentInputs.snapToleranceInput !== inputs.snapToleranceInput ||
@@ -711,6 +738,7 @@ export function PdfViewer({
     activePage,
     controlPoints,
     docState,
+    enableHighDensityPostPass,
     excludedRegionsOnPage,
     extractedLegend,
     file,
@@ -761,6 +789,25 @@ export function PdfViewer({
             }
           : zone
       );
+      setExtractedLegend({ ...extractedLegend, zones: newZones });
+    },
+    [extractedLegend, setExtractedLegend]
+  );
+
+  const toggleLegendItemGeometrySource = useCallback(
+    (indexToToggle: number) => {
+      if (!extractedLegend) return;
+      const newZones = extractedLegend.zones.map((zone, idx) => {
+        if (idx !== indexToToggle || !isSolidFillLegendItem(zone)) return zone;
+        const current = resolveZoneGeometrySource(zone);
+        return {
+          ...zone,
+          geometry_source:
+            current === 'pdf_outline'
+              ? ('parcel' as const)
+              : ('pdf_outline' as const)
+        };
+      });
       setExtractedLegend({ ...extractedLegend, zones: newZones });
     },
     [extractedLegend, setExtractedLegend]
@@ -1152,6 +1199,11 @@ export function PdfViewer({
                   <p className="mb-1 text-xs font-medium text-gray-800 dark:text-gray-100">
                     Legend filters
                   </p>
+                  <p className="mb-1.5 text-[11px] text-gray-600 dark:text-gray-400">
+                    High-density/apartment zones default to PDF outlines when a
+                    parcel dataset is loaded. Click Parcel or PDF on any zone to
+                    override.
+                  </p>
                   <ul className="flex flex-wrap gap-1.5">
                     {extractedLegend.zones.map((zone, index) => {
                       const isSolid = isSolidFillLegendItem(zone);
@@ -1160,17 +1212,25 @@ export function PdfViewer({
                         ? rgbToHex(parsedColor)
                         : '#888888';
                       const label = zone.code || zone.description;
+                      const geometrySource = resolveZoneGeometrySource(zone);
+                      const usesPdfOutline =
+                        isSolid && geometrySource === 'pdf_outline';
+                      const autoDefaultInfo = isSolid
+                        ? classifyHighDensityZone(zone)
+                        : { isHighDensity: false };
                       return (
                         <li
                           key={index}
                           className={
-                            isSolid
-                              ? 'flex items-center gap-1.5 border border-gray-300 bg-gray-50 px-2 py-1 text-xs dark:border-gray-600 dark:bg-gray-800'
-                              : 'flex items-center gap-1.5 border border-dashed border-amber-400 bg-amber-50/60 px-2 py-1 text-xs dark:border-amber-700 dark:bg-amber-950/30'
+                            !isSolid
+                              ? 'flex items-center gap-1.5 border border-dashed border-amber-400 bg-amber-50/60 px-2 py-1 text-xs dark:border-amber-700 dark:bg-amber-950/30'
+                              : usesPdfOutline
+                                ? 'flex items-center gap-1.5 border border-indigo-300 bg-indigo-50/70 px-2 py-1 text-xs dark:border-indigo-700 dark:bg-indigo-950/30'
+                                : 'flex items-center gap-1.5 border border-gray-300 bg-gray-50 px-2 py-1 text-xs dark:border-gray-600 dark:bg-gray-800'
                           }
                           title={
                             isSolid
-                              ? `${label} (${normalizedHex}${zone.calibration_source ? ` · ${zone.calibration_source}` : ''}) — click swatch to adjust color`
+                              ? `${label} (${normalizedHex}${zone.calibration_source ? ` · ${zone.calibration_source}` : ''}) — ${usesPdfOutline ? 'uses PDF outline' : 'uses parcel geometry'}`
                               : `${label}: outline-only or non-fill symbol (${normalizedHex}) — ignored during solid-fill color matching`
                           }
                         >
@@ -1204,7 +1264,32 @@ export function PdfViewer({
                           <span className="font-medium text-gray-700 dark:text-gray-200">
                             {label}
                           </span>
-                          {!isSolid && (
+                          {isSolid ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                toggleLegendItemGeometrySource(index)
+                              }
+                              aria-pressed={usesPdfOutline}
+                              aria-label={
+                                usesPdfOutline
+                                  ? `Geometry mode for ${label}: PDF outline. Click to use parcels`
+                                  : `Geometry mode for ${label}: Parcel. Click to use PDF outline`
+                              }
+                              title={
+                                usesPdfOutline
+                                  ? `Using PDF outline${autoDefaultInfo.isHighDensity && autoDefaultInfo.reason ? ` (${autoDefaultInfo.reason})` : ''} — click to switch to parcel geometry`
+                                  : 'Using parcel geometry — click to bypass parcels and use PDF outline'
+                              }
+                              className={
+                                usesPdfOutline
+                                  ? 'rounded border border-indigo-400 bg-indigo-100 px-1 py-0.5 text-[10px] font-semibold text-indigo-900 hover:bg-indigo-200 dark:border-indigo-600 dark:bg-indigo-900/70 dark:text-indigo-100 dark:hover:bg-indigo-800'
+                                  : 'rounded border border-gray-300 bg-white px-1 py-0.5 text-[10px] font-medium text-gray-600 hover:bg-gray-100 dark:border-gray-600 dark:bg-gray-900 dark:text-gray-300 dark:hover:bg-gray-700'
+                              }
+                            >
+                              {usesPdfOutline ? 'PDF' : 'Parcel'}
+                            </button>
+                          ) : (
                             <span className="text-[10px] text-amber-800 dark:text-amber-300">
                               outline
                             </span>
@@ -1348,55 +1433,85 @@ export function PdfViewer({
                   </p>
                 )}
                 {parcelFile && (
-                  <div className="flex flex-wrap items-center gap-3">
-                    <div className="flex items-center gap-2">
-                      <label
-                        className="text-xs text-gray-700 dark:text-gray-200"
-                        htmlFor="parcel-extraction-mode"
-                      >
-                        Parcel mode
-                      </label>
-                      <select
-                        id="parcel-extraction-mode"
-                        value={parcelMode}
-                        onChange={(event) =>
-                          setParcelMode(
-                            event.currentTarget.value as ParcelExtractionMode
-                          )
-                        }
-                        className="rounded border border-gray-300 bg-white px-2 py-1 text-xs dark:border-gray-600 dark:bg-gray-800"
-                      >
-                        <option value="classify_parcels">
-                          Classify individual parcels (highest accuracy)
-                        </option>
-                        <option value="dissolve_parcels">
-                          Merge adjacent same-zone parcels
-                        </option>
-                        <option value="snap_outlines">
-                          Snap PDF outlines only
-                        </option>
-                      </select>
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <div className="flex items-center gap-2">
+                        <label
+                          className="text-xs text-gray-700 dark:text-gray-200"
+                          htmlFor="parcel-extraction-mode"
+                        >
+                          Parcel mode
+                        </label>
+                        <select
+                          id="parcel-extraction-mode"
+                          value={parcelMode}
+                          onChange={(event) =>
+                            setParcelMode(
+                              event.currentTarget.value as ParcelExtractionMode
+                            )
+                          }
+                          className="rounded border border-gray-300 bg-white px-2 py-1 text-xs dark:border-gray-600 dark:bg-gray-800"
+                        >
+                          <option value="classify_parcels">
+                            Classify individual parcels (highest accuracy)
+                          </option>
+                          <option value="dissolve_parcels">
+                            Merge adjacent same-zone parcels
+                          </option>
+                          <option value="snap_outlines">
+                            Snap PDF outlines only
+                          </option>
+                        </select>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <label
+                          className="text-xs text-gray-700 dark:text-gray-200"
+                          htmlFor="parcel-snap-tolerance"
+                        >
+                          Snap tolerance (meters)
+                        </label>
+                        <input
+                          id="parcel-snap-tolerance"
+                          type="number"
+                          min="0.5"
+                          max="100"
+                          step="0.5"
+                          value={snapToleranceInput}
+                          onChange={(event) =>
+                            setSnapToleranceInput(event.currentTarget.value)
+                          }
+                          className="w-20 rounded border border-gray-300 bg-white px-2 py-1 text-xs dark:border-gray-600 dark:bg-gray-800"
+                        />
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2">
+                    {parcelMode !== 'snap_outlines' && (
                       <label
-                        className="text-xs text-gray-700 dark:text-gray-200"
-                        htmlFor="parcel-snap-tolerance"
+                        htmlFor="parcel-high-density-postpass"
+                        className="flex items-start gap-2 text-xs text-gray-700 dark:text-gray-200 cursor-pointer"
                       >
-                        Snap tolerance (meters)
+                        <input
+                          id="parcel-high-density-postpass"
+                          type="checkbox"
+                          checked={enableHighDensityPostPass}
+                          onChange={(event) =>
+                            setEnableHighDensityPostPass(
+                              event.currentTarget.checked
+                            )
+                          }
+                          disabled={isExtractingShapes}
+                          className="mt-0.5 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 dark:border-gray-600 dark:bg-gray-800"
+                        />
+                        <span>
+                          Auto-detect high-density parcel anomalies (post-pass)
+                          <span className="block text-[11px] text-gray-500 dark:text-gray-400">
+                            Circles back after parcel classification to replace
+                            stacked condo footprints and fill un-parceled
+                            apartment/high-rise gaps using PDF outlines (flagged
+                            for review).
+                          </span>
+                        </span>
                       </label>
-                      <input
-                        id="parcel-snap-tolerance"
-                        type="number"
-                        min="0.5"
-                        max="100"
-                        step="0.5"
-                        value={snapToleranceInput}
-                        onChange={(event) =>
-                          setSnapToleranceInput(event.currentTarget.value)
-                        }
-                        className="w-20 rounded border border-gray-300 bg-white px-2 py-1 text-xs dark:border-gray-600 dark:bg-gray-800"
-                      />
-                    </div>
+                    )}
                   </div>
                 )}
                 {shapeExtractionMessage && (
